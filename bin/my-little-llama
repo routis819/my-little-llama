@@ -407,29 +407,183 @@ fi
      (values rev-or-err snapshot-dir model-path mmproj-path))))
 
 ;;; ---------------------------------------------------------------------------
-;;; CLI entry point
+;;; CLI parsing & subcommands
 
 (define (print-usage port)
   (format port
 "Usage:
-  ~a [OPTIONS] help
-  ~a -h | --help
+  ~a [OPTIONS] list
+  ~a [OPTIONS] check
+  ~a help
+
+Options:
+  -c, --config PATH       Scheme config path (default: $MY_LITTLE_LLAMA_CONFIG,
+                          $XDG_CONFIG_HOME/my-little-llama/config.scm, or
+                          $HOME/.config/my-little-llama/config.scm)
+  --no-mmproj             Omit --mmproj / mmproj preset entries
+  --dry-run               Print generated config/command without writing or exec
+  --preset-out PATH       Output path for generated models.ini
+                          (default: $XDG_RUNTIME_DIR, $XDG_CACHE_HOME, or
+                          $HOME/.cache under my-little-llama/models.ini)
+  --host HOST             Override server.host
+  --port PORT             Override server.port
+  -h, --help              Show this help message
 "
-          %prog-name %prog-name))
+          %prog-name %prog-name %prog-name))
+
+(define (parse-cli args)
+  (let ((config-path #f)
+        (no-mmproj? #f)
+        (dry-run? #f)
+        (preset-out #f)
+        (host #f)
+        (port #f)
+        (help? #f)
+        (pos '())
+        (extra '()))
+    (define (need-arg flag rest)
+      (when (null? rest)
+        (cli-error "Option ~a requires an argument" flag))
+      (car rest))
+    (define (split-eq arg)
+      (let ((idx (string-index arg #\=)))
+        (cons (substring arg 0 idx)
+              (substring arg (+ idx 1)))))
+    (let loop ((xs args))
+      (if (null? xs)
+          (values config-path no-mmproj? dry-run? preset-out host port help?
+                  (reverse pos) extra)
+          (let ((arg (car xs))
+                (rest (cdr xs)))
+            (cond
+              ((string=? arg "--")
+               (set! extra rest)
+               (loop '()))
+              ((or (string=? arg "-h") (string=? arg "--help"))
+               (set! help? #t)
+               (loop rest))
+              ((or (string=? arg "-c") (string=? arg "--config"))
+               (set! config-path (need-arg arg rest))
+               (loop (cdr rest)))
+              ((string-prefix? "--config=" arg)
+               (set! config-path (cdr (split-eq arg)))
+               (loop rest))
+              ((string=? arg "--no-mmproj")
+               (set! no-mmproj? #t)
+               (loop rest))
+              ((string=? arg "--dry-run")
+               (set! dry-run? #t)
+               (loop rest))
+              ((string=? arg "--preset-out")
+               (set! preset-out (need-arg arg rest))
+               (loop (cdr rest)))
+              ((string-prefix? "--preset-out=" arg)
+               (set! preset-out (cdr (split-eq arg)))
+               (loop rest))
+              ((string=? arg "--host")
+               (set! host (need-arg arg rest))
+               (loop (cdr rest)))
+              ((string-prefix? "--host=" arg)
+               (set! host (cdr (split-eq arg)))
+               (loop rest))
+              ((string=? arg "--port")
+               (set! port (need-arg arg rest))
+               (loop (cdr rest)))
+              ((string-prefix? "--port=" arg)
+               (set! port (cdr (split-eq arg)))
+               (loop rest))
+              ((string-prefix? "-" arg)
+               (cli-error "Unknown option: ~a" arg))
+              (else
+               (set! pos (cons arg pos))
+               (loop rest))))))))
+
+(define (cmd-list cfg hub-dir no-mmproj?)
+  (let ((models (assoc-ref cfg 'models '())))
+    (for-each
+     (lambda (m)
+       (let* ((model-key (car m))
+              (model-spec (ensure-alist (format #f "model ~s" model-key) (cdr m)))
+              (alias-val (or (assoc-ref model-spec 'alias #f) model-key))
+              (hf-repo (or (assoc-ref model-spec 'hf-repo #f) "<missing>")))
+         (call-with-values
+          (lambda () (probe-model-files hub-dir model-key model-spec no-mmproj?))
+          (lambda (ok? rev-or-err _snapshot-dir _model-path _mmproj-path)
+            (format #t "~a\talias=~a\trepo=~a\tstatus=~a (~a)~%"
+                    model-key alias-val hf-repo
+                    (if ok? "OK" "MISSING")
+                    (if ok? (string-append "rev=" rev-or-err) rev-or-err))))))
+     models)))
+
+(define (cmd-check cfg config-path hub-dir no-mmproj?)
+  (let ((failures 0)
+        (ld-paths (assoc-ref cfg 'ld-library-paths '()))
+        (models (assoc-ref cfg 'models '())))
+    (format #t "config: ~a [OK]~%" config-path)
+    (format #t "HF_HOME/hub: ~a [OK]~%" hub-dir)
+    (unless (list? ld-paths)
+      (die "'ld-library-paths' must be a list of strings"))
+    (for-each
+     (lambda (raw)
+       (let ((expanded (expand-env-vars (ensure-nonempty-string "ld-library-paths entry" raw))))
+         (if (directory-exists? expanded)
+             (format #t "ld_library_path: ~a [OK]~%" expanded)
+             (begin
+               (set! failures (+ failures 1))
+               (format (current-error-port)
+                       "~a: check failed: ld_library_path is not a directory: ~a~%"
+                       %prog-name expanded)))))
+     ld-paths)
+    (for-each
+     (lambda (m)
+       (let* ((model-key (car m))
+              (model-spec (ensure-alist (format #f "model ~s" model-key) (cdr m))))
+         (call-with-values
+          (lambda () (probe-model-files hub-dir model-key model-spec no-mmproj?))
+          (lambda (ok? rev-or-err _snapshot-dir _model-path _mmproj-path)
+            (if ok?
+                (format #t "model ~a: rev=~a [OK]~%" model-key rev-or-err)
+                (begin
+                  (set! failures (+ failures 1))
+                  (format (current-error-port)
+                          "~a: check failed: model ~a: ~a~%"
+                          %prog-name model-key rev-or-err)))))))
+     models)
+    (when (> failures 0)
+      (die "Check failed with ~a error(s)" failures))
+    (format #t "All checks passed.~%")))
 
 (define (main args)
   (let ((major (or (string->number (major-version)) 0)))
     (when (< major 3)
       (die "GNU Guile 3.0 or newer is required (found version ~a)" (version))))
-  (let ((rest (cdr args)))
-    (cond
-      ((null? rest)
-       (print-usage (current-error-port))
-       (exit 2))
-      ((or (member "-h" rest)
-           (member "--help" rest)
-           (string=? (car rest) "help"))
-       (print-usage (current-output-port))
-       (exit 0))
-      (else
-       (cli-error "Unknown subcommand or option: ~a" (car rest))))))
+  (call-with-values
+   (lambda () (parse-cli (cdr args)))
+   (lambda (cli-config no-mmproj? dry-run? preset-out host port help? pos extra-args)
+     (cond
+       (help?
+        (print-usage (current-output-port))
+        (exit 0))
+       ((null? pos)
+        (print-usage (current-error-port))
+        (exit 2))
+       ((string=? (car pos) "help")
+        (print-usage (current-output-port))
+        (exit 0))
+       (else
+        (let* ((config-path (resolve-config-path cli-config))
+               (cfg (load-config config-path))
+               (hf-home (resolve-hf-home))
+               (cmd (car pos))
+               (rest (cdr pos)))
+          (cond
+            ((string=? cmd "list")
+             (unless (null? rest)
+               (cli-error "'list' takes no positional arguments"))
+             (cmd-list cfg (require-hf-hub-dir hf-home) no-mmproj?))
+            ((string=? cmd "check")
+             (unless (null? rest)
+               (cli-error "'check' takes no positional arguments"))
+             (cmd-check cfg config-path (require-hf-hub-dir hf-home) no-mmproj?))
+            (else
+             (cli-error "Unknown subcommand: ~a" cmd)))))))))
