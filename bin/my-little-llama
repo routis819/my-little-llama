@@ -92,6 +92,188 @@ fi
     (else (die "Option key must be a symbol or string, got ~s" k))))
 
 ;;; ---------------------------------------------------------------------------
+;;; Environment variable expansion (pure Scheme scanner)
+
+(define (ascii-var-start? ch)
+  (or (and (char>=? ch #\A) (char<=? ch #\Z))
+      (and (char>=? ch #\a) (char<=? ch #\z))
+      (char=? ch #\_)))
+
+(define (ascii-var-char? ch)
+  (or (ascii-var-start? ch)
+      (and (char>=? ch #\0) (char<=? ch #\9))))
+
+(define (valid-var-name? name)
+  (and (not (string-null? name))
+       (ascii-var-start? (string-ref name 0))
+       (string-every ascii-var-char? name)))
+
+(define (expand-env-vars str)
+  "Expand $$ -> $, ${VAR}, and $VAR in STR. Exits non-zero on syntax errors or unset/empty vars."
+  (ensure-string "path string" str)
+  (let ((len (string-length str)))
+    (let loop ((i 0) (chunks '()))
+      (if (>= i len)
+          (string-concatenate (reverse chunks))
+          (let ((ch (string-ref str i)))
+            (if (not (char=? ch #\$))
+                (let ((next-dollar (string-index str #\$ (+ i 1))))
+                  (if next-dollar
+                      (loop next-dollar
+                            (cons (substring str i next-dollar) chunks))
+                      (loop len
+                            (cons (substring str i len) chunks))))
+                (let ((next (+ i 1)))
+                  (cond
+                    ((>= next len)
+                     (die "Trailing '$' in value: ~s" str))
+                    ((char=? (string-ref str next) #\$)
+                     (loop (+ next 1) (cons "$" chunks)))
+                    ((char=? (string-ref str next) #\{)
+                     (let ((close (string-index str #\} (+ next 1))))
+                       (unless close
+                         (die "Unclosed '${' in value: ~s" str))
+                       (let ((var (substring str (+ next 1) close)))
+                         (unless (valid-var-name? var)
+                           (die "Invalid environment variable name '${~a}' in: ~s" var str))
+                         (loop (+ close 1)
+                               (cons (require-env var) chunks)))))
+                    ((ascii-var-start? (string-ref str next))
+                     (let scan ((end (+ next 1)))
+                       (if (and (< end len)
+                                (ascii-var-char? (string-ref str end)))
+                           (scan (+ end 1))
+                           (let ((var (substring str next end)))
+                             (loop end (cons (require-env var) chunks))))))
+                    (else
+                     (die "Invalid '$' reference in value: ~s" str))))))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Path & filesystem helpers
+
+(define (safe-lstat path)
+  (catch 'system-error
+    (lambda () (lstat path))
+    (lambda _ #f)))
+
+(define (safe-stat path)
+  (catch 'system-error
+    (lambda () (stat path))
+    (lambda _ #f)))
+
+(define (directory-exists? path)
+  (let ((st (safe-stat path)))
+    (and st (eq? 'directory (stat:type st)))))
+
+(define (list-dir-entries dir)
+  (let ((d (catch 'system-error
+             (lambda () (opendir dir))
+             (lambda (key . args)
+               (die "Cannot open directory ~a: ~a" dir args)))))
+    (dynamic-wind
+      (lambda () #f)
+      (lambda ()
+        (let loop ((acc '()))
+          (let ((entry (readdir d)))
+            (if (eof-object? entry)
+                (reverse acc)
+                (loop (cons entry acc))))))
+      (lambda () (closedir d)))))
+
+(define (ensure-directory dir)
+  (cond
+    ((or (string-null? dir) (string=? dir "/") (string=? dir "."))
+     #t)
+    ((directory-exists? dir)
+     #t)
+    ((file-exists? dir)
+     (die "Path exists and is not a directory: ~a" dir))
+    (else
+     (ensure-directory (dirname dir))
+     (catch 'system-error
+       (lambda () (mkdir dir #o755))
+       (lambda (key . args)
+         (unless (directory-exists? dir)
+           (die "Failed to create directory ~a: ~a" dir args)))))))
+
+(define (resolve-config-path cli-config)
+  (let ((path
+         (cond
+           (cli-config
+            (ensure-nonempty-string "--config" cli-config))
+           ((getenv-nonempty "MY_LITTLE_LLAMA_CONFIG"))
+           ((getenv-nonempty "XDG_CONFIG_HOME")
+            => (lambda (xdg) (string-append xdg "/my-little-llama/config.scm")))
+           ((getenv-nonempty "HOME")
+            => (lambda (home) (string-append home "/.config/my-little-llama/config.scm")))
+           (else
+            (die "Cannot locate config.scm: pass --config or set MY_LITTLE_LLAMA_CONFIG, XDG_CONFIG_HOME, or HOME")))))
+    (unless (file-exists? path)
+      (die "Config file does not exist: ~a" path))
+    (unless (access? path R_OK)
+      (die "Config file is not readable: ~a" path))
+    path))
+
+(define (read-scm-config path)
+  (let ((result
+         (catch #t
+           (lambda ()
+             (call-with-input-file path
+               (lambda (port)
+                 (let ((cfg (read port)))
+                   (if (eof-object? cfg)
+                       (cons 'empty #f)
+                       (let ((extra (read port)))
+                         (if (eof-object? extra)
+                             (cons 'ok cfg)
+                             (cons 'trailing extra))))))))
+           (lambda (key . args)
+             (die "Failed to parse Scheme config ~a: ~a ~s" path key args)))))
+    (case (car result)
+      ((ok) (cdr result))
+      ((empty) (die "Config file is empty: ~a" path))
+      ((trailing) (die "Trailing S-expression after root config in ~a: ~s" path (cdr result))))))
+
+(define (load-config path)
+  (let ((cfg (read-scm-config path)))
+    (ensure-alist "config root" cfg)
+    (let ((models (assoc-ref cfg 'models #f)))
+      (unless (alist? models)
+        (die "Config ~a must define a (models ...) association list" path))
+      (when (null? models)
+        (die "Config ~a has an empty (models ...) list" path))
+      (for-each
+       (lambda (m)
+         (ensure-nonempty-string "model key" (car m)))
+       models))
+    cfg))
+
+(define (resolve-hf-home)
+  (let ((hf-home (require-env "HF_HOME")))
+    (unless (directory-exists? hf-home)
+      (die "HF_HOME is not a directory: ~a" hf-home))
+    hf-home))
+
+(define (require-hf-hub-dir hf-home)
+  (let ((hub-dir (string-append hf-home "/hub")))
+    (unless (directory-exists? hub-dir)
+      (die "Hugging Face hub directory does not exist: ~a" hub-dir))
+    hub-dir))
+
+(define (resolve-preset-out-path cli-preset-out)
+  (cond
+    (cli-preset-out
+     (ensure-nonempty-string "--preset-out" cli-preset-out))
+    ((getenv-nonempty "XDG_RUNTIME_DIR")
+     => (lambda (dir) (string-append dir "/my-little-llama/models.ini")))
+    ((getenv-nonempty "XDG_CACHE_HOME")
+     => (lambda (dir) (string-append dir "/my-little-llama/models.ini")))
+    ((getenv-nonempty "HOME")
+     => (lambda (home) (string-append home "/.cache/my-little-llama/models.ini")))
+    (else
+     (die "Cannot determine preset output path: pass --preset-out or set XDG_RUNTIME_DIR, XDG_CACHE_HOME, or HOME"))))
+
+;;; ---------------------------------------------------------------------------
 ;;; CLI entry point
 
 (define (print-usage port)
