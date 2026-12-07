@@ -407,11 +407,137 @@ fi
      (values rev-or-err snapshot-dir model-path mmproj-path))))
 
 ;;; ---------------------------------------------------------------------------
+;;; Option merging & CLI args
+
+(define (option-unset? v)
+  (or (eq? v #f) (eq? v 'none) (eq? v 'null)))
+
+(define (scalar->string key v)
+  (cond
+    ((string? v) v)
+    ((number? v) (number->string v))
+    (else (die "Option ~s has unsupported value ~s (expected string, number, boolean, or list)"
+               key v))))
+
+(define (merge-alists base override)
+  "Merge two alists preserving BASE key order, replacing overridden keys and appending new keys."
+  (let* ((replaced
+          (map (lambda (entry)
+                 (let ((ov (assoc (car entry) override)))
+                   (if ov ov entry)))
+               base))
+         (added
+          (filter (lambda (entry)
+                    (not (assoc (car entry) base)))
+                  override)))
+    (append replaced added)))
+
+(define (alist->cli-args alist)
+  (append-map
+   (lambda (entry)
+     (let ((k (key->string (car entry)))
+           (v (cdr entry)))
+       (cond
+         ((eq? v #t)
+          (list (string-append "--" k)))
+         ((option-unset? v)
+          '())
+         ((list? v)
+          (append-map (lambda (elem)
+                        (list (string-append "--" k)
+                              (scalar->string k elem)))
+                      v))
+         (else
+          (list (string-append "--" k)
+                (scalar->string k v))))))
+   alist))
+
+;;; ---------------------------------------------------------------------------
+;;; Execution & environment setup
+
+(define (compute-ld-library-path cfg)
+  (let* ((raw-paths (assoc-ref cfg 'ld-library-paths '()))
+         (path-list
+          (begin
+            (unless (list? raw-paths)
+              (die "'ld-library-paths' must be a list of strings"))
+            (map (lambda (p)
+                   (expand-env-vars (ensure-nonempty-string "ld-library-paths entry" p)))
+                 raw-paths)))
+         (existing (getenv-nonempty "LD_LIBRARY_PATH"))
+         (existing-parts (if existing
+                             (filter (lambda (s) (not (string-null? s)))
+                                     (string-split existing #\:))
+                             '()))
+         (all-parts (append path-list existing-parts)))
+    (if (null? all-parts)
+        #f
+        (string-join all-parts ":"))))
+
+(define (executable-file? path)
+  (and (file-exists? path)
+       (not (directory-exists? path))
+       (access? path X_OK)))
+
+(define (find-executable binary)
+  (if (string-index binary #\/)
+      (and (executable-file? binary) binary)
+      (let ((path-env (getenv-nonempty "PATH")))
+        (and path-env
+             (let loop ((dirs (string-split path-env #\:)))
+               (if (null? dirs)
+                   #f
+                   (let* ((dir (car dirs))
+                          (cand (if (string-null? dir)
+                                    binary
+                                    (string-append dir "/" binary))))
+                     (if (executable-file? cand)
+                         cand
+                         (loop (cdr dirs))))))))))
+
+(define (shell-quote str)
+  (let ((safe-char?
+         (lambda (c)
+           (or (ascii-var-char? c)
+               (memv c '(#\. #\/ #\: #\= #\, #\-))))))
+    (if (and (not (string-null? str))
+             (string-every safe-char? str))
+        str
+        (string-append
+         "'"
+         (string-join (string-split str #\') "'\\''")
+         "'"))))
+
+(define (format-command binary ld-lib-path argv)
+  (let ((cmd-str (string-join (map shell-quote (cons binary argv)) " ")))
+    (if ld-lib-path
+        (string-append "LD_LIBRARY_PATH=" (shell-quote ld-lib-path) " " cmd-str)
+        cmd-str)))
+
+(define (exec-llama-server binary ld-lib-path argv dry-run?)
+  (if dry-run?
+      (begin
+        (display (format-command binary ld-lib-path argv))
+        (newline)
+        (exit 0))
+      (begin
+        (unless (find-executable binary)
+          (format (current-error-port)
+                  "~a: error: Executable not found or not executable: ~a~%"
+                  %prog-name binary)
+          (exit 127))
+        (when ld-lib-path
+          (setenv "LD_LIBRARY_PATH" ld-lib-path))
+        (apply execlp binary binary argv))))
+
+;;; ---------------------------------------------------------------------------
 ;;; CLI parsing & subcommands
 
 (define (print-usage port)
   (format port
 "Usage:
+  ~a [OPTIONS] run <model> [-- <extra-llama-server-args>...]
+  ~a [OPTIONS] <model> [-- <extra-llama-server-args>...]
   ~a [OPTIONS] list
   ~a [OPTIONS] check
   ~a help
@@ -429,7 +555,7 @@ Options:
   --port PORT             Override server.port
   -h, --help              Show this help message
 "
-          %prog-name %prog-name %prog-name))
+          %prog-name %prog-name %prog-name %prog-name %prog-name))
 
 (define (parse-cli args)
   (let ((config-path #f)
@@ -497,6 +623,40 @@ Options:
               (else
                (set! pos (cons arg pos))
                (loop rest))))))))
+
+(define (make-cli-overrides host port)
+  (append
+   (if host (list (cons 'host (ensure-nonempty-string "--host" host))) '())
+   (if port (list (cons 'port (ensure-nonempty-string "--port" port))) '())))
+
+(define (cmd-run cfg hf-home model-key no-mmproj? dry-run? cli-overrides extra-args)
+  (let* ((models (assoc-ref cfg 'models '()))
+         (model-spec (assoc-ref models model-key #f)))
+    (unless model-spec
+      (die "Unknown model ~s (available: ~{~a~^, ~})"
+           model-key (map car models)))
+    (let* ((binary (ensure-nonempty-string "binary" (assoc-ref cfg 'binary "llama-server")))
+           (ld-lib-path (compute-ld-library-path cfg))
+           (server-opts (ensure-alist "server" (assoc-ref cfg 'server '())))
+           (defaults (ensure-alist "defaults" (assoc-ref cfg 'defaults '())))
+           (model-opts (ensure-alist "options" (assoc-ref model-spec 'options '())))
+           (alias-val (assoc-ref model-spec 'alias #f))
+           (merged (merge-alists
+                    (merge-alists (merge-alists server-opts defaults) model-opts)
+                    cli-overrides))
+           (hub-dir (require-hf-hub-dir hf-home)))
+      (call-with-values
+       (lambda () (resolve-model-files hub-dir model-key model-spec no-mmproj?))
+       (lambda (_rev _snapshot-dir model-path mmproj-path)
+         (let ((argv (append
+                      (list "-m" model-path)
+                      (if mmproj-path (list "--mmproj" mmproj-path) '())
+                      (if (and (string? alias-val) (not (string-null? alias-val)))
+                          (list "--alias" alias-val)
+                          '())
+                      (alist->cli-args merged)
+                      extra-args)))
+           (exec-llama-server binary ld-lib-path argv dry-run?)))))))
 
 (define (cmd-list cfg hub-dir no-mmproj?)
   (let ((models (assoc-ref cfg 'models '())))
@@ -574,9 +734,14 @@ Options:
         (let* ((config-path (resolve-config-path cli-config))
                (cfg (load-config config-path))
                (hf-home (resolve-hf-home))
+               (cli-overrides (make-cli-overrides host port))
                (cmd (car pos))
                (rest (cdr pos)))
           (cond
+            ((string=? cmd "run")
+             (when (not (= (length rest) 1))
+               (cli-error "'run' requires exactly one <model> argument"))
+             (cmd-run cfg hf-home (car rest) no-mmproj? dry-run? cli-overrides extra-args))
             ((string=? cmd "list")
              (unless (null? rest)
                (cli-error "'list' takes no positional arguments"))
@@ -585,5 +750,8 @@ Options:
              (unless (null? rest)
                (cli-error "'check' takes no positional arguments"))
              (cmd-check cfg config-path (require-hf-hub-dir hf-home) no-mmproj?))
+            ((and (null? rest)
+                  (assoc cmd (assoc-ref cfg 'models '())))
+             (cmd-run cfg hf-home cmd no-mmproj? dry-run? cli-overrides extra-args))
             (else
-             (cli-error "Unknown subcommand: ~a" cmd)))))))))
+             (cli-error "Unknown subcommand or model: ~a" cmd)))))))))
