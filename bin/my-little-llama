@@ -407,7 +407,7 @@ fi
      (values rev-or-err snapshot-dir model-path mmproj-path))))
 
 ;;; ---------------------------------------------------------------------------
-;;; Option merging & CLI args
+;;; Option merging, CLI args, and INI rendering
 
 (define (option-unset? v)
   (or (eq? v #f) (eq? v 'none) (eq? v 'null)))
@@ -451,6 +451,79 @@ fi
           (list (string-append "--" k)
                 (scalar->string k v))))))
    alist))
+
+(define (ini-value-lines key val)
+  (let ((kstr (key->string key)))
+    (cond
+      ((eq? val #t)
+       (list (format #f "~a = true" kstr)))
+      ((option-unset? val)
+       '())
+      ((list? val)
+       (map (lambda (elem)
+              (format #f "~a = ~a" kstr (scalar->string kstr elem)))
+            val))
+      (else
+       (list (format #f "~a = ~a" kstr (scalar->string kstr val)))))))
+
+(define (render-ini-section name entries)
+  (let ((lines (append-map (lambda (e) (ini-value-lines (car e) (cdr e)))
+                           entries)))
+    (string-join (cons (format #f "[~a]" name) lines) "\n")))
+
+(define (render-models-preset cfg hub-dir no-mmproj?)
+  (let* ((defaults (ensure-alist "defaults" (assoc-ref cfg 'defaults '())))
+         (models (ensure-alist "models" (assoc-ref cfg 'models '())))
+         ;; Only promote default keys to [*] when no model unsets them with #f/'none/'null.
+         (global-defaults
+          (filter
+           (lambda (entry)
+             (let ((k (car entry))
+                   (v (cdr entry)))
+               (and (not (option-unset? v))
+                    (not (any (lambda (m)
+                                (let* ((mspec (ensure-alist "model" (cdr m)))
+                                       (mopts (ensure-alist "options"
+                                                            (assoc-ref mspec 'options '())))
+                                       (pair (assoc k mopts)))
+                                  (and pair (option-unset? (cdr pair)))))
+                              models)))))
+           defaults))
+         (sections '()))
+    (when (not (null? global-defaults))
+      (set! sections (cons (render-ini-section "*" global-defaults) sections)))
+    (for-each
+     (lambda (m)
+       (let* ((model-key (car m))
+              (model-spec (ensure-alist (format #f "model ~s" model-key) (cdr m)))
+              (mopts (ensure-alist "options" (assoc-ref model-spec 'options '())))
+              (alias-val (assoc-ref model-spec 'alias #f))
+              (section-name (if (and (string? alias-val) (not (string-null? alias-val)))
+                                alias-val
+                                model-key)))
+         (call-with-values
+          (lambda () (resolve-model-files hub-dir model-key model-spec no-mmproj?))
+          (lambda (_rev _snapshot-dir model-path mmproj-path)
+            (let* ((merged (merge-alists defaults mopts))
+                   (filtered
+                    (filter
+                     (lambda (entry)
+                       (let ((k (car entry))
+                             (v (cdr entry)))
+                         (and (not (option-unset? v))
+                              (let ((gd (assoc k global-defaults)))
+                                (not (and gd (equal? v (cdr gd))))))))
+                     merged))
+                   (entries
+                    (append
+                     (list (cons 'model model-path))
+                     (if mmproj-path (list (cons 'mmproj mmproj-path)) '())
+                     filtered)))
+              (set! sections (cons (render-ini-section section-name entries) sections)))))))
+     models)
+    (string-append "version = 1\n\n"
+                   (string-join (reverse sections) "\n\n")
+                   "\n")))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Execution & environment setup
@@ -538,6 +611,8 @@ fi
 "Usage:
   ~a [OPTIONS] run <model> [-- <extra-llama-server-args>...]
   ~a [OPTIONS] <model> [-- <extra-llama-server-args>...]
+  ~a [OPTIONS] router [-- <extra-llama-server-args>...]
+  ~a [OPTIONS] render-preset
   ~a [OPTIONS] list
   ~a [OPTIONS] check
   ~a help
@@ -555,7 +630,7 @@ Options:
   --port PORT             Override server.port
   -h, --help              Show this help message
 "
-          %prog-name %prog-name %prog-name %prog-name %prog-name))
+          %prog-name %prog-name %prog-name %prog-name %prog-name %prog-name %prog-name))
 
 (define (parse-cli args)
   (let ((config-path #f)
@@ -658,6 +733,40 @@ Options:
                       extra-args)))
            (exec-llama-server binary ld-lib-path argv dry-run?)))))))
 
+(define (cmd-router cfg hf-home no-mmproj? dry-run? preset-out cli-overrides extra-args)
+  (let* ((binary (ensure-nonempty-string "binary" (assoc-ref cfg 'binary "llama-server")))
+         (ld-lib-path (compute-ld-library-path cfg))
+         (server-opts (ensure-alist "server" (assoc-ref cfg 'server '())))
+         (router-opts (ensure-alist "router" (assoc-ref cfg 'router '())))
+         (merged (merge-alists (merge-alists server-opts router-opts) cli-overrides))
+         (preset-path (resolve-preset-out-path preset-out))
+         (hub-dir (require-hf-hub-dir hf-home))
+         (ini-text (render-models-preset cfg hub-dir no-mmproj?))
+         (argv (append (list "--models-preset" preset-path)
+                       (alist->cli-args merged)
+                       extra-args)))
+    (if dry-run?
+        (begin
+          (format #t "# target preset: ~a~%~a~%# command:~%~a~%"
+                  preset-path
+                  (string-trim-right ini-text)
+                  (format-command binary ld-lib-path argv))
+          (exit 0))
+        (begin
+          (ensure-directory (dirname preset-path))
+          (call-with-output-file preset-path
+            (lambda (port) (put-string port ini-text)))
+          (exec-llama-server binary ld-lib-path argv #f)))))
+
+(define (cmd-render-preset cfg hub-dir no-mmproj? dry-run? preset-out)
+  (let ((ini-text (render-models-preset cfg hub-dir no-mmproj?)))
+    (if (and preset-out (not dry-run?))
+        (begin
+          (ensure-directory (dirname preset-out))
+          (call-with-output-file preset-out
+            (lambda (port) (put-string port ini-text))))
+        (display ini-text))))
+
 (define (cmd-list cfg hub-dir no-mmproj?)
   (let ((models (assoc-ref cfg 'models '())))
     (for-each
@@ -742,6 +851,14 @@ Options:
              (when (not (= (length rest) 1))
                (cli-error "'run' requires exactly one <model> argument"))
              (cmd-run cfg hf-home (car rest) no-mmproj? dry-run? cli-overrides extra-args))
+            ((string=? cmd "router")
+             (unless (null? rest)
+               (cli-error "'router' takes no positional arguments"))
+             (cmd-router cfg hf-home no-mmproj? dry-run? preset-out cli-overrides extra-args))
+            ((string=? cmd "render-preset")
+             (unless (null? rest)
+               (cli-error "'render-preset' takes no positional arguments"))
+             (cmd-render-preset cfg (require-hf-hub-dir hf-home) no-mmproj? dry-run? preset-out))
             ((string=? cmd "list")
              (unless (null? rest)
                (cli-error "'list' takes no positional arguments"))
