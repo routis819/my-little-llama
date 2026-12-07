@@ -407,6 +407,148 @@ fi
      (values rev-or-err snapshot-dir model-path mmproj-path))))
 
 ;;; ---------------------------------------------------------------------------
+;;; Hugging Face Hub CLI sync (best-effort on run/router, strict on update)
+
+(define (ascii-digit? ch)
+  (and (char>=? ch #\0) (char<=? ch #\9)))
+
+(define (shard-glob-name filename)
+  "Convert 'prefix-00001-of-00002.gguf' into 'prefix-*-of-00002.gguf'; otherwise return FILENAME."
+  (if (not (string-suffix? ".gguf" filename))
+      filename
+      (let* ((stem (substring filename 0 (- (string-length filename) 5)))
+             (slen (string-length stem)))
+        (let scan-total ((i (- slen 1)))
+          (if (and (>= i 0) (ascii-digit? (string-ref stem i)))
+              (scan-total (- i 1))
+              (let ((total-start (+ i 1)))
+                (if (or (= total-start slen)
+                        (< total-start 4)
+                        (not (string=? (substring stem (- total-start 4) total-start) "-of-")))
+                    filename
+                    (let scan-idx ((j (- total-start 5)))
+                      (if (and (>= j 0) (ascii-digit? (string-ref stem j)))
+                          (scan-idx (- j 1))
+                          (let ((idx-start (+ j 1)))
+                            (if (or (= idx-start (- total-start 4))
+                                    (< idx-start 2)
+                                    (not (char=? (string-ref stem (- idx-start 1)) #\-)))
+                                filename
+                                (let ((prefix (substring stem 0 (- idx-start 1)))
+                                      (total (substring stem total-start slen)))
+                                  (string-append prefix "-*-of-" total ".gguf")))))))))))))
+
+(define (file->include-patterns target)
+  (let ((glob (shard-glob-name target)))
+    (if (string-index glob #\/)
+        (list glob)
+        (list glob (string-append "*/" glob)))))
+
+(define (model-hf-include-patterns model-spec no-mmproj?)
+  (let ((custom (assoc-ref model-spec 'hf-include #f)))
+    (if (and custom (not (option-unset? custom)))
+        (begin
+          (unless (and (list? custom) (not (null? custom)))
+            (die "'hf-include' must be a non-empty list of glob strings"))
+          (map (lambda (p) (ensure-nonempty-string "hf-include pattern" p))
+               custom))
+        (let* ((model-file (assoc-ref model-spec 'model-file #f))
+               (mmproj-file (assoc-ref model-spec 'mmproj-file #f))
+               (model-pats (file->include-patterns model-file))
+               (mmproj-pats
+                (if (or no-mmproj?
+                        (not mmproj-file)
+                        (option-unset? mmproj-file)
+                        (and (string? mmproj-file) (string-null? (string-trim-both mmproj-file))))
+                    '()
+                    (file->include-patterns mmproj-file))))
+          (delete-duplicates (append model-pats mmproj-pats) string=?)))))
+
+(define (sync-model-from-hf hf-binary model-key model-spec no-mmproj? on-fail dry-run?)
+  "Update MODEL-KEY via HF_BINARY. ON-FAIL is 'die, 'warn, or 'report (returns #t on success, #f on failure)."
+  (ensure-alist (format #f "model ~s" model-key) model-spec)
+  (let ((fail
+         (lambda (fmt . args)
+           (case on-fail
+             ((die) (apply die fmt args))
+             ((warn)
+              (apply warn fmt args)
+              #f)
+             ((report)
+              (let ((port (current-error-port)))
+                (format port "~a: error: " %prog-name)
+                (apply format port fmt args)
+                (newline port))
+              #f)))))
+    (let* ((hf-repo (assoc-ref model-spec 'hf-repo #f))
+           (hf-ref (assoc-ref model-spec 'hf-ref "main"))
+           (model-file (assoc-ref model-spec 'model-file #f)))
+      (cond
+        ((not (valid-hf-repo? hf-repo))
+         (fail "Model ~a has missing or invalid 'hf-repo'" model-key))
+        ((not (and (string? hf-ref)
+                   (not (string-null? (string-trim-both hf-ref)))
+                   (not (string-prefix? "/" hf-ref))
+                   (not (member ".." (string-split hf-ref #\/)))))
+         (fail "Model ~a has invalid 'hf-ref': ~s" model-key hf-ref))
+        ((not (and (string? model-file) (not (string-null? (string-trim-both model-file)))))
+         (fail "Model ~a is missing 'model-file'" model-key))
+        (else
+         (let* ((patterns (model-hf-include-patterns model-spec no-mmproj?))
+                (hf-args (append
+                          (list "download" hf-repo "--revision" hf-ref)
+                          (append-map (lambda (p) (list "--include" p)) patterns)))
+                (hf-exe (find-executable hf-binary)))
+           (if dry-run?
+               (if hf-exe
+                   (begin
+                     (format #t "# update (~a): ~a~%"
+                             model-key (format-command hf-binary #f hf-args))
+                     #t)
+                   (if (eq? on-fail 'warn)
+                       (begin
+                         (format #t "# update (~a): skipped ('~a' not found; will use local cache)~%"
+                                 model-key hf-binary)
+                         #f)
+                       (begin
+                         (format (current-error-port)
+                                 "~a: error: Executable not found or not executable: ~a~%"
+                                 %prog-name hf-binary)
+                         (exit 127))))
+               (if (not hf-exe)
+                   (if (eq? on-fail 'warn)
+                       (begin
+                         (warn "Hugging Face CLI '~a' not found; skipping update for ~a and using local cache"
+                               hf-binary model-key)
+                         #f)
+                       (begin
+                         (format (current-error-port)
+                                 "~a: error: Executable not found or not executable: ~a~%"
+                                 %prog-name hf-binary)
+                         (exit 127)))
+                   (let ((res (catch 'system-error
+                                (lambda () (apply system* hf-binary hf-args))
+                                (lambda (key . args) (cons 'exec-error args)))))
+                     (cond
+                       ((pair? res)
+                        (fail "Failed to update model ~a via '~a' (exec error ~s)~a"
+                              model-key hf-binary (cdr res)
+                              (if (eq? on-fail 'warn) "; falling back to local cache" "")))
+                       ((eqv? (status:exit-val res) 0)
+                        #t)
+                       (else
+                        (let ((reason
+                               (cond
+                                 ((status:exit-val res)
+                                  => (lambda (code) (format #f "exit code ~a" code)))
+                                 ((status:term-sig res)
+                                  => (lambda (sig) (format #f "signal ~a" sig)))
+                                 (else (format #f "status ~a" res)))))
+                          (fail "Failed to update model ~a via '~a' (~a)~a"
+                                model-key hf-binary reason
+                                (if (eq? on-fail 'warn) "; falling back to local cache" ""))))))))))))))
+
+;;; ---------------------------------------------------------------------------
 ;;; Option merging, CLI args, and INI rendering
 
 (define (option-unset? v)
@@ -612,6 +754,7 @@ fi
   ~a [OPTIONS] run <model> [-- <extra-llama-server-args>...]
   ~a [OPTIONS] <model> [-- <extra-llama-server-args>...]
   ~a [OPTIONS] router [-- <extra-llama-server-args>...]
+  ~a [OPTIONS] update [<model>]
   ~a [OPTIONS] render-preset
   ~a [OPTIONS] list
   ~a [OPTIONS] check
@@ -622,6 +765,7 @@ Options:
                           $XDG_CONFIG_HOME/my-little-llama/config.scm, or
                           $HOME/.config/my-little-llama/config.scm)
   --no-mmproj             Omit --mmproj / mmproj preset entries
+  --no-update             Skip Hugging Face model update before running
   --dry-run               Print generated config/command without writing or exec
   --preset-out PATH       Output path for generated models.ini
                           (default: $XDG_RUNTIME_DIR, $XDG_CACHE_HOME, or
@@ -630,11 +774,13 @@ Options:
   --port PORT             Override server.port
   -h, --help              Show this help message
 "
-          %prog-name %prog-name %prog-name %prog-name %prog-name %prog-name %prog-name))
+          %prog-name %prog-name %prog-name %prog-name
+          %prog-name %prog-name %prog-name %prog-name))
 
 (define (parse-cli args)
   (let ((config-path #f)
         (no-mmproj? #f)
+        (no-update? #f)
         (dry-run? #f)
         (preset-out #f)
         (host #f)
@@ -652,7 +798,7 @@ Options:
               (substring arg (+ idx 1)))))
     (let loop ((xs args))
       (if (null? xs)
-          (values config-path no-mmproj? dry-run? preset-out host port help?
+          (values config-path no-mmproj? no-update? dry-run? preset-out host port help?
                   (reverse pos) extra)
           (let ((arg (car xs))
                 (rest (cdr xs)))
@@ -671,6 +817,9 @@ Options:
                (loop rest))
               ((string=? arg "--no-mmproj")
                (set! no-mmproj? #t)
+               (loop rest))
+              ((string=? arg "--no-update")
+               (set! no-update? #t)
                (loop rest))
               ((string=? arg "--dry-run")
                (set! dry-run? #t)
@@ -704,13 +853,18 @@ Options:
    (if host (list (cons 'host (ensure-nonempty-string "--host" host))) '())
    (if port (list (cons 'port (ensure-nonempty-string "--port" port))) '())))
 
-(define (cmd-run cfg hf-home model-key no-mmproj? dry-run? cli-overrides extra-args)
+(define (auto-update-enabled? cfg no-update?)
+  (and (not no-update?)
+       (not (option-unset? (assoc-ref cfg 'auto-update #t)))))
+
+(define (cmd-run cfg hf-home model-key no-mmproj? no-update? dry-run? cli-overrides extra-args)
   (let* ((models (assoc-ref cfg 'models '()))
          (model-spec (assoc-ref models model-key #f)))
     (unless model-spec
       (die "Unknown model ~s (available: ~{~a~^, ~})"
            model-key (map car models)))
     (let* ((binary (ensure-nonempty-string "binary" (assoc-ref cfg 'binary "llama-server")))
+           (hf-binary (ensure-nonempty-string "hf-binary" (assoc-ref cfg 'hf-binary "hf")))
            (ld-lib-path (compute-ld-library-path cfg))
            (server-opts (ensure-alist "server" (assoc-ref cfg 'server '())))
            (defaults (ensure-alist "defaults" (assoc-ref cfg 'defaults '())))
@@ -718,45 +872,78 @@ Options:
            (alias-val (assoc-ref model-spec 'alias #f))
            (merged (merge-alists
                     (merge-alists (merge-alists server-opts defaults) model-opts)
-                    cli-overrides))
-           (hub-dir (require-hf-hub-dir hf-home)))
-      (call-with-values
-       (lambda () (resolve-model-files hub-dir model-key model-spec no-mmproj?))
-       (lambda (_rev _snapshot-dir model-path mmproj-path)
-         (let ((argv (append
-                      (list "-m" model-path)
-                      (if mmproj-path (list "--mmproj" mmproj-path) '())
-                      (if (and (string? alias-val) (not (string-null? alias-val)))
-                          (list "--alias" alias-val)
-                          '())
-                      (alist->cli-args merged)
-                      extra-args)))
-           (exec-llama-server binary ld-lib-path argv dry-run?)))))))
+                    cli-overrides)))
+      (when (auto-update-enabled? cfg no-update?)
+        (sync-model-from-hf hf-binary model-key model-spec no-mmproj? 'warn dry-run?))
+      (let ((hub-dir (require-hf-hub-dir hf-home)))
+        (call-with-values
+         (lambda () (resolve-model-files hub-dir model-key model-spec no-mmproj?))
+         (lambda (_rev _snapshot-dir model-path mmproj-path)
+           (let ((argv (append
+                        (list "-m" model-path)
+                        (if mmproj-path (list "--mmproj" mmproj-path) '())
+                        (if (and (string? alias-val) (not (string-null? alias-val)))
+                            (list "--alias" alias-val)
+                            '())
+                        (alist->cli-args merged)
+                        extra-args)))
+             (exec-llama-server binary ld-lib-path argv dry-run?))))))))
 
-(define (cmd-router cfg hf-home no-mmproj? dry-run? preset-out cli-overrides extra-args)
+(define (cmd-router cfg hf-home no-mmproj? no-update? dry-run? preset-out cli-overrides extra-args)
   (let* ((binary (ensure-nonempty-string "binary" (assoc-ref cfg 'binary "llama-server")))
+         (hf-binary (ensure-nonempty-string "hf-binary" (assoc-ref cfg 'hf-binary "hf")))
          (ld-lib-path (compute-ld-library-path cfg))
          (server-opts (ensure-alist "server" (assoc-ref cfg 'server '())))
          (router-opts (ensure-alist "router" (assoc-ref cfg 'router '())))
          (merged (merge-alists (merge-alists server-opts router-opts) cli-overrides))
          (preset-path (resolve-preset-out-path preset-out))
-         (hub-dir (require-hf-hub-dir hf-home))
-         (ini-text (render-models-preset cfg hub-dir no-mmproj?))
-         (argv (append (list "--models-preset" preset-path)
-                       (alist->cli-args merged)
-                       extra-args)))
-    (if dry-run?
+         (models (assoc-ref cfg 'models '())))
+    (when (auto-update-enabled? cfg no-update?)
+      (for-each
+       (lambda (m)
+         (sync-model-from-hf hf-binary (car m) (cdr m) no-mmproj? 'warn dry-run?))
+       models))
+    (let* ((hub-dir (require-hf-hub-dir hf-home))
+           (ini-text (render-models-preset cfg hub-dir no-mmproj?))
+           (argv (append (list "--models-preset" preset-path)
+                         (alist->cli-args merged)
+                         extra-args)))
+      (if dry-run?
+          (begin
+            (format #t "# target preset: ~a~%~a~%# command:~%~a~%"
+                    preset-path
+                    (string-trim-right ini-text)
+                    (format-command binary ld-lib-path argv))
+            (exit 0))
+          (begin
+            (ensure-directory (dirname preset-path))
+            (call-with-output-file preset-path
+              (lambda (port) (put-string port ini-text)))
+            (exec-llama-server binary ld-lib-path argv #f))))))
+
+(define (cmd-update cfg target-model no-mmproj? dry-run?)
+  (let* ((hf-binary (ensure-nonempty-string "hf-binary" (assoc-ref cfg 'hf-binary "hf")))
+         (models (assoc-ref cfg 'models '())))
+    (if target-model
+        (let ((model-spec (assoc-ref models target-model #f)))
+          (unless model-spec
+            (die "Unknown model ~s (available: ~{~a~^, ~})"
+                 target-model (map car models)))
+          (sync-model-from-hf hf-binary target-model model-spec no-mmproj? 'die dry-run?))
         (begin
-          (format #t "# target preset: ~a~%~a~%# command:~%~a~%"
-                  preset-path
-                  (string-trim-right ini-text)
-                  (format-command binary ld-lib-path argv))
-          (exit 0))
-        (begin
-          (ensure-directory (dirname preset-path))
-          (call-with-output-file preset-path
-            (lambda (port) (put-string port ini-text)))
-          (exec-llama-server binary ld-lib-path argv #f)))))
+          (unless (find-executable hf-binary)
+            (format (current-error-port)
+                    "~a: error: Executable not found or not executable: ~a~%"
+                    %prog-name hf-binary)
+            (exit 127))
+          (let ((failures 0))
+            (for-each
+             (lambda (m)
+               (unless (sync-model-from-hf hf-binary (car m) (cdr m) no-mmproj? 'report dry-run?)
+                 (set! failures (+ failures 1))))
+             models)
+            (when (> failures 0)
+              (die "Update failed for ~a model(s)" failures)))))))
 
 (define (cmd-render-preset cfg hub-dir no-mmproj? dry-run? preset-out)
   (let ((ini-text (render-models-preset cfg hub-dir no-mmproj?)))
@@ -828,7 +1015,7 @@ Options:
       (die "GNU Guile 3.0 or newer is required (found version ~a)" (version))))
   (call-with-values
    (lambda () (parse-cli (cdr args)))
-   (lambda (cli-config no-mmproj? dry-run? preset-out host port help? pos extra-args)
+   (lambda (cli-config no-mmproj? no-update? dry-run? preset-out host port help? pos extra-args)
      (cond
        (help?
         (print-usage (current-output-port))
@@ -850,11 +1037,15 @@ Options:
             ((string=? cmd "run")
              (when (not (= (length rest) 1))
                (cli-error "'run' requires exactly one <model> argument"))
-             (cmd-run cfg hf-home (car rest) no-mmproj? dry-run? cli-overrides extra-args))
+             (cmd-run cfg hf-home (car rest) no-mmproj? no-update? dry-run? cli-overrides extra-args))
             ((string=? cmd "router")
              (unless (null? rest)
                (cli-error "'router' takes no positional arguments"))
-             (cmd-router cfg hf-home no-mmproj? dry-run? preset-out cli-overrides extra-args))
+             (cmd-router cfg hf-home no-mmproj? no-update? dry-run? preset-out cli-overrides extra-args))
+            ((string=? cmd "update")
+             (when (> (length rest) 1)
+               (cli-error "'update' takes at most one <model> argument"))
+             (cmd-update cfg (if (null? rest) #f (car rest)) no-mmproj? dry-run?))
             ((string=? cmd "render-preset")
              (unless (null? rest)
                (cli-error "'render-preset' takes no positional arguments"))
@@ -869,6 +1060,6 @@ Options:
              (cmd-check cfg config-path (require-hf-hub-dir hf-home) no-mmproj?))
             ((and (null? rest)
                   (assoc cmd (assoc-ref cfg 'models '())))
-             (cmd-run cfg hf-home cmd no-mmproj? dry-run? cli-overrides extra-args))
+             (cmd-run cfg hf-home cmd no-mmproj? no-update? dry-run? cli-overrides extra-args))
             (else
              (cli-error "Unknown subcommand or model: ~a" cmd)))))))))
