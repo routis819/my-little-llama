@@ -1,0 +1,120 @@
+#!/bin/sh
+# -*- mode: scheme -*-
+if command -v guile-3.0 >/dev/null 2>&1; then
+  exec guile-3.0 --no-auto-compile -e main -s "$0" "$@"
+elif command -v guile3.0 >/dev/null 2>&1; then
+  exec guile3.0 --no-auto-compile -e main -s "$0" "$@"
+elif command -v guile >/dev/null 2>&1; then
+  exec guile --no-auto-compile -e main -s "$0" "$@"
+else
+  echo "my-little-llama: error: Guile 3 (guile-3.0 / guile3.0 / guile) not found in PATH" >&2
+  exit 127
+fi
+!#
+;;; my-little-llama - Guile 3 launcher and preset generator for llama-server.
+;;;
+;;; Requires only GNU Guile 3.0 (no external Guile libraries):
+;;;   Ubuntu 24.04: sudo apt install guile-3.0
+;;;   CentOS/RHEL:  guile30
+;;;
+;;; Configuration lookup order:
+;;;   1. -c / --config PATH
+;;;   2. $MY_LITTLE_LLAMA_CONFIG
+;;;   3. $XDG_CONFIG_HOME/my-little-llama/config.scm
+;;;   4. $HOME/.config/my-little-llama/config.scm
+
+(use-modules (ice-9 format)
+             (ice-9 textual-ports)
+             (srfi srfi-1))
+
+(define %prog-name "my-little-llama")
+
+;;; ---------------------------------------------------------------------------
+;;; Diagnostics & basic helpers
+
+(define (warn fmt . args)
+  (let ((port (current-error-port)))
+    (format port "~a: warning: " %prog-name)
+    (apply format port fmt args)
+    (newline port)))
+
+(define (die fmt . args)
+  (let ((port (current-error-port)))
+    (format port "~a: error: " %prog-name)
+    (apply format port fmt args)
+    (newline port)
+    (exit 1)))
+
+(define (cli-error fmt . args)
+  (let ((port (current-error-port)))
+    (format port "~a: error: " %prog-name)
+    (apply format port fmt args)
+    (newline port)
+    (exit 2)))
+
+(define (alist? x)
+  (and (list? x) (every pair? x)))
+
+(define (assoc-ref alist key default)
+  (let ((pair (assoc key alist)))
+    (if pair (cdr pair) default)))
+
+(define (getenv-nonempty name)
+  (let ((val (getenv name)))
+    (if (and val (not (string-null? val)))
+        val
+        #f)))
+
+(define (require-env name)
+  (or (getenv-nonempty name)
+      (die "Required environment variable ~a is not set or empty" name)))
+
+(define (ensure-string who val)
+  (unless (string? val)
+    (die "~a must be a string, got: ~s" who val))
+  val)
+
+(define (ensure-nonempty-string who val)
+  (ensure-string who val)
+  (when (string-null? (string-trim-both val))
+    (die "~a must be a non-empty string" who))
+  val)
+
+(define (ensure-alist who val)
+  (unless (alist? val)
+    (die "~a must be an association list" who))
+  val)
+
+(define (key->string k)
+  (cond
+    ((symbol? k) (symbol->string k))
+    ((string? k) k)
+    (else (die "Option key must be a symbol or string, got ~s" k))))
+
+;;; ---------------------------------------------------------------------------
+;;; CLI entry point
+
+(define (print-usage port)
+  (format port
+"Usage:
+  ~a [OPTIONS] help
+  ~a -h | --help
+"
+          %prog-name %prog-name))
+
+(define (main args)
+  (let ((major (or (string->number (major-version)) 0)))
+    (when (< major 3)
+      (die "GNU Guile 3.0 or newer is required (found version ~a)" (version))))
+  (let ((rest (cdr args)))
+    (cond
+      ((null? rest)
+       (print-usage (current-error-port))
+       (exit 2))
+      ((or (member "-h" rest)
+           (member "--help" rest)
+           (string=? (car rest) "help"))
+       (print-usage (current-output-port))
+       (exit 0))
+      (else
+       (cli-error "Unknown subcommand or option: ~a" (car rest))))))

@@ -1,0 +1,91 @@
+;; my-little-llama configuration (data-only Scheme S-expression)
+;; Default location: $XDG_CONFIG_HOME/my-little-llama/config.scm
+;;                   or $HOME/.config/my-little-llama/config.scm
+((version . 1)
+ (binary . "llama-server")
+ (hf-binary . "hf")
+ (auto-update . #t)
+ (ld-library-paths . ("$HOME/.local/lib"))
+
+ (server
+  (host . "0.0.0.0")
+  (port . 8000)
+  (timeout . 600)
+  (metrics . #t)
+  (no-webui . #t))
+
+ (router
+  (models-max . 1)
+  (sleep-idle-seconds . 600))
+
+ (defaults
+  (device . "ROCm0,ROCm1")
+  (split-mode . "layer")
+  (tensor-split . "1,1")
+  (fit . "off")
+  (load-mode . "dio")
+  (threads . 8)
+  (parallel . 1)
+  (n-gpu-layers . 999)
+  (flash-attn . "on")
+  (cache-ram . 4096)
+  (jinja . #t))
+
+ (models
+  ("gemma-4-26b-a4b"
+   (hf-repo . "unsloth/gemma-4-26B-A4B-it-GGUF")
+   (hf-ref . "main")
+   (model-file . "gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf")
+   (mmproj-file . "mmproj-F16.gguf")
+   (alias . "gemma-4-26b-a4b")
+   (options
+    (ubatch-size . 512)
+    (cache-type-k . "f16")
+    (cache-type-v . "f16")
+    (ctx-size . 262144)
+    (temp . 1.0)
+    (top-p . 0.95)
+    (top-k . 64)
+    (min-p . 0.0)
+    (repeat-penalty . 1.0)))
+
+  ("gemma-4-31b"
+   (hf-repo . "unsloth/gemma-4-31B-it-GGUF")
+   (hf-ref . "main")
+   (model-file . "gemma-4-31B-it-UD-Q8_K_XL.gguf")
+   (mmproj-file . "mmproj-F16.gguf")
+   (alias . "gemma-4-31b")
+   (options
+    (ubatch-size . 512)
+    (cache-type-k . "f16")
+    (cache-type-v . "q8_0")
+    (ctx-size . 262144)
+    (cache-ram . #f) ; defaults의 cache-ram 해제
+    (temp . 1.0)
+    (top-p . 0.95)
+    (top-k . 64)
+    (min-p . 0.0)
+    (repeat-penalty . 1.0)))
+
+  ("qwen4-35b-a3b"
+   (hf-repo . "unsloth/Qwen4-35B-A3B-GGUF")
+   (hf-ref . "main")
+   (model-file . "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf")
+   (mmproj-file . "mmproj-F16.gguf")
+   (alias . "qwen4-35b-a3b")
+   (options
+    (image-min-tokens . 1024)
+    ;; Layer 2 Engram/PLE (~20.5B) CPU offload
+    (override-tensor . ("per_layer_token_embd\\.weight=CPU"))
+    (batch-size . 2048)
+    (ubatch-size . 384)
+    (flash-attn . "auto")
+    (cache-type-k . "f16")
+    (cache-type-v . "f16")
+    (ctx-size . 131072)
+    (temp . 1.0)
+    (top-p . 0.95)
+    (top-k . 20)
+    (min-p . 0.0)
+    (repeat-penalty . 1.0)
+    (reasoning-format . "auto")))))
