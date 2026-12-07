@@ -274,6 +274,139 @@ fi
      (die "Cannot determine preset output path: pass --preset-out or set XDG_RUNTIME_DIR, XDG_CACHE_HOME, or HOME"))))
 
 ;;; ---------------------------------------------------------------------------
+;;; Hugging Face cache resolution
+
+(define (valid-hf-repo? hf-repo)
+  (and (string? hf-repo)
+       (not (string-null? (string-trim-both hf-repo)))
+       (not (string-prefix? "/" hf-repo))
+       (not (string-suffix? "/" hf-repo))
+       (string-index hf-repo #\/)
+       (not (member ".." (string-split hf-repo #\/)))))
+
+(define (repo-cache-dir hub-dir hf-repo)
+  ;; HF hub converts "/" to "--" in models--org--repo.
+  (let ((parts (string-split hf-repo #\/)))
+    (string-append hub-dir "/models--" (string-join parts "--"))))
+
+(define (probe-snapshot-dir hub-dir hf-repo hf-ref)
+  (cond
+    ((not (valid-hf-repo? hf-repo))
+     (values #f (format #f "Invalid hf_repo ~s (expected '<org>/<repo>')" hf-repo) #f))
+    ((not (and (string? hf-ref)
+               (not (string-null? (string-trim-both hf-ref)))
+               (not (string-prefix? "/" hf-ref))
+               (not (member ".." (string-split hf-ref #\/)))))
+     (values #f (format #f "Invalid hf_ref ~s for repo ~a" hf-ref hf-repo) #f))
+    (else
+     (let* ((repo-dir (repo-cache-dir hub-dir hf-repo))
+            (ref-file (string-append repo-dir "/refs/" hf-ref)))
+       (cond
+         ((not (directory-exists? repo-dir))
+          (values #f (format #f "Model cache directory not found for ~a: ~a" hf-repo repo-dir) #f))
+         ((not (file-exists? ref-file))
+          (values #f (format #f "Ref file not found for ~a (~a): ~a" hf-repo hf-ref ref-file) #f))
+         (else
+          (let* ((rev (string-trim-both (call-with-input-file ref-file get-string-all)))
+                 (snapshot-dir (string-append repo-dir "/snapshots/" rev)))
+            (cond
+              ((string-null? rev)
+               (values #f (format #f "Empty revision in ref file: ~a" ref-file) #f))
+              ((not (directory-exists? snapshot-dir))
+               (values #f (format #f "Snapshot directory not found for ~a (~a -> ~a): ~a"
+                                  hf-repo hf-ref rev snapshot-dir) #f))
+              (else
+               (values #t rev snapshot-dir))))))))))
+
+(define (probe-file-in-snapshot snapshot-dir target-file)
+  (cond
+    ((not (and (string? target-file)
+               (not (string-null? (string-trim-both target-file)))
+               (not (string-prefix? "/" target-file))
+               (not (member ".." (string-split target-file #\/)))))
+     (values #f (format #f "Invalid relative file path ~s" target-file)))
+    (else
+     (let* ((direct (string-append snapshot-dir "/" target-file))
+            (direct-st (safe-stat direct)))
+       (cond
+         ((and direct-st (eq? 'regular (stat:type direct-st)))
+          (values #t direct))
+         ((string-index target-file #\/)
+          (values #f (format #f "File ~a not found in snapshot ~a" target-file snapshot-dir)))
+         (else
+          (let ((matches
+                 (let walk ((dir snapshot-dir) (acc '()))
+                   (fold
+                    (lambda (entry cur)
+                      (if (or (string=? entry ".") (string=? entry ".."))
+                          cur
+                          (let* ((full (string-append dir "/" entry))
+                                 (lst (safe-lstat full)))
+                            (cond
+                              ((and lst (eq? 'directory (stat:type lst)))
+                               (walk full cur))
+                              (else
+                               (let ((st (safe-stat full)))
+                                 (if (and st
+                                          (eq? 'regular (stat:type st))
+                                          (string=? entry target-file))
+                                     (cons full cur)
+                                     cur)))))))
+                    acc
+                    (list-dir-entries dir)))))
+            (cond
+              ((null? matches)
+               (values #f (format #f "File ~a not found in snapshot ~a" target-file snapshot-dir)))
+              ((> (length matches) 1)
+               (values #f (format #f "Multiple matches for ~a in ~a (specify a relative subpath in config.scm): ~{~a~^, ~}"
+                                  target-file snapshot-dir (reverse matches))))
+              (else
+               (values #t (car matches)))))))))))
+
+(define (probe-model-files hub-dir model-key model-spec no-mmproj?)
+  (ensure-alist (format #f "model ~s" model-key) model-spec)
+  (let* ((hf-repo (assoc-ref model-spec 'hf-repo #f))
+         (hf-ref (assoc-ref model-spec 'hf-ref "main"))
+         (model-file (assoc-ref model-spec 'model-file #f))
+         (mmproj-file (assoc-ref model-spec 'mmproj-file #f)))
+    (cond
+      ((not (and (string? hf-repo) (not (string-null? (string-trim-both hf-repo)))))
+       (values #f (format #f "Model ~a is missing 'hf-repo'" model-key) #f #f #f))
+      ((not (and (string? model-file) (not (string-null? (string-trim-both model-file)))))
+       (values #f (format #f "Model ~a is missing 'model-file'" model-key) #f #f #f))
+      (else
+       (call-with-values
+        (lambda () (probe-snapshot-dir hub-dir hf-repo hf-ref))
+        (lambda (snap-ok? rev-or-err snapshot-dir)
+          (if (not snap-ok?)
+              (values #f rev-or-err #f #f #f)
+              (call-with-values
+               (lambda () (probe-file-in-snapshot snapshot-dir model-file))
+               (lambda (m-ok? model-or-err)
+                 (if (not m-ok?)
+                     (values #f model-or-err #f #f #f)
+                     (if (or no-mmproj?
+                             (not mmproj-file)
+                             (eq? mmproj-file 'none)
+                             (eq? mmproj-file 'null)
+                             (and (string? mmproj-file) (string-null? mmproj-file)))
+                         (values #t rev-or-err snapshot-dir model-or-err #f)
+                         (call-with-values
+                          (lambda () (probe-file-in-snapshot snapshot-dir mmproj-file))
+                          (lambda (mm-ok? mm-or-err)
+                            (if (not mm-ok?)
+                                (values #f mm-or-err #f #f #f)
+                                (values #t rev-or-err snapshot-dir model-or-err mm-or-err)))))))))))))))
+
+(define (resolve-model-files hub-dir model-key model-spec no-mmproj?)
+  (call-with-values
+   (lambda () (probe-model-files hub-dir model-key model-spec no-mmproj?))
+   (lambda (ok? rev-or-err snapshot-dir model-path mmproj-path)
+     (unless ok?
+       (die "~a" rev-or-err))
+     (values rev-or-err snapshot-dir model-path mmproj-path))))
+
+;;; ---------------------------------------------------------------------------
 ;;; CLI entry point
 
 (define (print-usage port)
