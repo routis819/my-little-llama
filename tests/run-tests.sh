@@ -423,5 +423,48 @@ else
   fail "render-systemd with positional arg should exit 2 (got $RC)"
 fi
 
+assert_not_contains "render-systemd omits system-only network-online.target" "network-online.target" "$UNIT_STDOUT"
+
+# 11. render-systemd edge cases: argv[0] $, %, backslash/quote escaping, control chars, relative paths, unset ld-library-paths var
+SPECIAL_DIR="$TMP/dir \$1/sub%2"
+mkdir -p "$SPECIAL_DIR"
+ln -s "$BIN" "$SPECIAL_DIR/my-little-llama"
+SPECIAL_UNIT=$("$SPECIAL_DIR/my-little-llama" -c "$EXAMPLE_CFG" --host 'a"b\c' render-systemd)
+assert_contains "ExecStart argv[0] preserves single $ and escapes %" "ExecStart=\"$TMP/dir \$1/sub%%2/my-little-llama\"" "$SPECIAL_UNIT"
+assert_contains "ExecStart escapes backslash and quote in args" '--host "a\"b\\c"' "$SPECIAL_UNIT"
+
+ESC_ENV_UNIT=$(CUSTOM_LIB_ROOT="$TMP/a\"b\\c" "$BIN" -c "$TMP/systemd-env.scm" render-systemd)
+assert_contains "Environment escapes backslash and quote" 'Environment="CUSTOM_LIB_ROOT='"$TMP"'/a\"b\\c"' "$ESC_ENV_UNIT"
+
+if run_expect_fail 1 "$BIN" -c "$EXAMPLE_CFG" --host "bad	tab" render-systemd; then
+  assert_contains "control char in ExecStart arg exits 1" "control characters" "$OUT"
+else
+  fail "control char in ExecStart arg should exit 1 (got $RC)"
+fi
+
+if run_expect_fail 1 env CUSTOM_LIB_ROOT="$(printf 'bad\nline')" "$BIN" -c "$TMP/systemd-env.scm" render-systemd; then
+  assert_contains "newline in Environment var exits 1" "control characters" "$OUT"
+else
+  fail "newline in Environment var should exit 1 (got $RC)"
+fi
+
+mkdir -p "$TMP/rel-cwd/sub"
+cp "$EXAMPLE_CFG" "$TMP/rel-cwd/sub/cfg.scm"
+REL_UNIT=$(cd "$TMP/rel-cwd" && "$BIN" -c sub/cfg.scm --preset-out out/models.ini render-systemd)
+assert_contains "relative -c and --preset-out resolve to absolute paths" "ExecStart=$BIN -c $TMP/rel-cwd/sub/cfg.scm --preset-out $TMP/rel-cwd/out/models.ini router" "$REL_UNIT"
+
+cat > "$TMP/unset-hf-home-ld.scm" <<'EOF'
+((ld-library-paths . ("$HF_HOME/lib"))
+ (models
+  ("m1"
+   (hf-repo . "org/sha")
+   (model-file . "model.gguf"))))
+EOF
+if run_expect_fail 1 env -u HF_HOME HF_HUB_CACHE="$TMP/custom-hub" "$BIN" -c "$TMP/unset-hf-home-ld.scm" render-systemd; then
+  assert_contains "unset HF_HOME referenced in ld-library-paths fails render-systemd" "HF_HOME" "$OUT"
+else
+  fail "unset HF_HOME in ld-library-paths should exit 1 (got $RC)"
+fi
+
 printf 'Summary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

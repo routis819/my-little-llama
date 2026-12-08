@@ -762,33 +762,37 @@ fi
     (else
      (die "Cannot determine systemd user unit path: pass --unit-out or set XDG_CONFIG_HOME or HOME"))))
 
-(define (resolve-existing-abs-path path)
+(define (resolve-existing-file-abs-path path)
   (let ((parts (string-split path #\/)))
-    (cond
-      ((and (string-prefix? "/" path)
-            (not (member "." parts))
-            (not (member ".." parts)))
-       path)
-      ((and (not (string-index path #\/))
-            (not (file-exists? path)))
-       (let ((found (find-executable path)))
-         (canonicalize-path (or found path))))
-      (else
-       (canonicalize-path path)))))
+    (if (and (string-prefix? "/" path)
+             (not (member "." parts))
+             (not (member ".." parts)))
+        path
+        (canonicalize-path path))))
+
+(define (resolve-executable-abs-path path)
+  (if (string-index path #\/)
+      (resolve-existing-file-abs-path path)
+      (let ((found (find-executable path)))
+        (if found
+            (resolve-existing-file-abs-path found)
+            (canonicalize-path path)))))
 
 (define (resolve-output-abs-path path)
   (if (string-prefix? "/" path)
       path
       (string-append (getcwd) "/" path)))
 
-(define (systemd-check-single-line! who str)
-  (when (or (string-index str #\newline)
-            (string-index str #\return))
-    (die "~a cannot contain newline characters for systemd unit output: ~s" who str)))
+(define (systemd-check-no-control-chars! who str)
+  (when (string-any (lambda (ch)
+                      (let ((code (char->integer ch)))
+                        (or (< code 32) (= code 127))))
+                    str)
+    (die "~a cannot contain control characters for systemd unit output: ~s" who str)))
 
 (define (systemd-escape-env-assignment key val)
-  (systemd-check-single-line! (format #f "systemd environment key ~s" key) key)
-  (systemd-check-single-line! (format #f "systemd environment ~a" key) val)
+  (systemd-check-no-control-chars! (format #f "systemd environment key ~s" key) key)
+  (systemd-check-no-control-chars! (format #f "systemd environment ~a" key) val)
   (let* ((raw (string-append key "=" val))
          (escaped
           (string-concatenate
@@ -801,12 +805,12 @@ fi
                 (string->list raw)))))
     (string-append "Environment=\"" escaped "\"")))
 
-(define (systemd-quote-exec-arg str)
-  (systemd-check-single-line! "systemd ExecStart argument" str)
+(define (systemd-quote-exec-arg str escape-dollar?)
+  (systemd-check-no-control-chars! "systemd ExecStart argument" str)
   (let ((safe-char?
          (lambda (c)
            (or (ascii-var-char? c)
-               (memv c '(#\. #\/ #\: #\= #\, #\- #\_ #\@ #\+))))))
+               (memv c '(#\. #\/ #\: #\= #\, #\- #\@ #\+))))))
     (if (and (not (string-null? str))
              (string-every safe-char? str))
         str
@@ -817,7 +821,7 @@ fi
                          ((#\\) "\\\\")
                          ((#\") "\\\"")
                          ((#\%) "%%")
-                         ((#\$) "$$")
+                         ((#\$) (if escape-dollar? "$$" "$"))
                          (else (string ch))))
                      (string->list str)))))
           (string-append "\"" escaped "\"")))))
@@ -844,15 +848,16 @@ fi
          (extra-vars
           (filter-map
            (lambda (name)
-             (if (member name '("HOME" "PATH" "HF_HOME" "HF_HUB_CACHE"))
+             (if (or (string=? name "HOME")
+                     (assoc name base-vars))
                  #f
                  (cons name (require-env name))))
            ref-vars)))
     (append base-vars extra-vars)))
 
 (define (render-systemd-unit cfg prog-path config-path no-mmproj? no-draft? no-update? preset-out host port extra-args)
-  (let* ((abs-prog (resolve-existing-abs-path prog-path))
-         (abs-cfg (resolve-existing-abs-path config-path))
+  (let* ((abs-prog (resolve-executable-abs-path prog-path))
+         (abs-cfg (resolve-existing-file-abs-path config-path))
          (exec-argv
           (append
            (list abs-prog "-c" abs-cfg)
@@ -867,7 +872,12 @@ fi
            (if port (list "--port" (ensure-nonempty-string "--port" port)) '())
            (list "router")
            (if (null? extra-args) '() (cons "--" extra-args))))
-         (exec-line (string-join (map systemd-quote-exec-arg exec-argv) " "))
+         (exec-line
+          (string-join
+           (cons (systemd-quote-exec-arg (car exec-argv) #f)
+                 (map (lambda (arg) (systemd-quote-exec-arg arg #t))
+                      (cdr exec-argv)))
+           " "))
          (env-lines (map (lambda (pair)
                            (systemd-escape-env-assignment (car pair) (cdr pair)))
                          (collect-systemd-env-pairs cfg))))
@@ -880,19 +890,21 @@ fi
        "#   Persistent: ${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/my-little-llama.service"
        "#   Runtime:    $XDG_RUNTIME_DIR/systemd/user/my-little-llama.service"
        "#"
-       "# Usage:"
+       "# Usage (persistent unit):"
        "#   my-little-llama --install-unit render-systemd"
        "#   systemctl --user daemon-reload"
        "#   systemctl --user enable --now my-little-llama.service"
        "#   systemctl --user status my-little-llama.service"
        "#   journalctl --user -u my-little-llama.service -f"
        "#   loginctl enable-linger \"$USER\"   # keep running after logout"
+       "#"
+       "# Usage (runtime-only unit under $XDG_RUNTIME_DIR/systemd/user/):"
+       "#   systemctl --user daemon-reload"
+       "#   systemctl --user start my-little-llama.service   # or enable --runtime --now"
        ""
        "[Unit]"
        "Description=my-little-llama (llama-server Router Mode)"
        "Documentation=https://github.com/routis819/my-little-llama"
-       "After=network-online.target"
-       "Wants=network-online.target"
        ""
        "[Service]"
        "# my-little-llama updates/renders models.ini and execs into llama-server."
