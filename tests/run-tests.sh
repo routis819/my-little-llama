@@ -345,5 +345,83 @@ DRAFT_OT_INI=$("$BIN" -c "$TMP/draft-ot.scm" render-preset)
 assert_contains "render-preset comma-joins override-tensor-draft" 'override-tensor-draft = blk\.0\.ffn=CPU,blk\.1\.ffn=CPU' "$DRAFT_OT_INI"
 assert_contains "render-preset comma-joins spec-draft-override-tensor" 'spec-draft-override-tensor = blk\.2\.ffn=CPU,blk\.3\.ffn=CPU' "$DRAFT_OT_INI"
 
+# 10. render-systemd unit generation, escaping, and installation
+UNIT_STDOUT=$("$BIN" -c "$EXAMPLE_CFG" render-systemd)
+assert_contains "render-systemd has [Unit]" "[Unit]" "$UNIT_STDOUT"
+assert_contains "render-systemd has [Service]" "[Service]" "$UNIT_STDOUT"
+assert_contains "render-systemd has [Install]" "[Install]" "$UNIT_STDOUT"
+assert_contains "render-systemd uses Type=simple" "Type=simple" "$UNIT_STDOUT"
+assert_contains "render-systemd includes systemctl --user comment" "systemctl --user daemon-reload" "$UNIT_STDOUT"
+assert_contains "render-systemd exports HF_HOME" "Environment=\"HF_HOME=$HF_HOME\"" "$UNIT_STDOUT"
+assert_contains "render-systemd exports PATH" "Environment=\"PATH=$PATH\"" "$UNIT_STDOUT"
+assert_contains "render-systemd ExecStart invokes router with abs config" "ExecStart=$BIN -c $EXAMPLE_CFG router" "$UNIT_STDOUT"
+
+UNIT_FLAGS=$("$BIN" -c "$EXAMPLE_CFG" --no-mmproj --no-draft --no-update --host 127.0.0.1 --port 8081 --preset-out "$TMP/p.ini" render-systemd -- --webui)
+assert_contains "render-systemd forwards flags and extra args" "ExecStart=$BIN -c $EXAMPLE_CFG --no-mmproj --no-draft --no-update --preset-out $TMP/p.ini --host 127.0.0.1 --port 8081 router -- --webui" "$UNIT_FLAGS"
+
+cat > "$TMP/systemd-env.scm" <<'EOF'
+((ld-library-paths . ("$CUSTOM_LIB_ROOT/lib"))
+ (models
+  ("m1"
+   (hf-repo . "org/sha")
+   (model-file . "model.gguf"))))
+EOF
+UNIT_ENV=$(env -u HF_HOME HF_HUB_CACHE="$TMP/custom%hub" CUSTOM_LIB_ROOT="$TMP/rocm\$100" "$BIN" -c "$TMP/systemd-env.scm" --port '80%0' --host 'a b$c' render-systemd)
+assert_contains "render-systemd exports HF_HUB_CACHE without HF_HOME and escapes %" 'Environment="HF_HUB_CACHE='"$TMP"'/custom%%hub"' "$UNIT_ENV"
+assert_contains "render-systemd exports custom ld-library-paths var keeping literal $" 'Environment="CUSTOM_LIB_ROOT='"$TMP"'/rocm$100"' "$UNIT_ENV"
+assert_contains "render-systemd escapes spaces, $, % in ExecStart" '--host "a b$$c" --port "80%%0" router' "$UNIT_ENV"
+
+UNIT_CUSTOM="$TMP/units/custom.service"
+UNIT_DRY_OUT=$("$BIN" -c "$EXAMPLE_CFG" --dry-run --unit-out "$UNIT_CUSTOM" render-systemd)
+assert_contains "dry-run --unit-out prints target unit" "# target unit: $UNIT_CUSTOM" "$UNIT_DRY_OUT"
+if [ ! -e "$UNIT_CUSTOM" ]; then
+  pass "dry-run --unit-out does not write file"
+else
+  fail "dry-run --unit-out should not write file"
+fi
+
+UNIT_WRITE_OUT=$("$BIN" -c "$EXAMPLE_CFG" --unit-out "$UNIT_CUSTOM" render-systemd)
+assert_contains "--unit-out prints written path" "Wrote systemd user unit: $UNIT_CUSTOM" "$UNIT_WRITE_OUT"
+if [ -f "$UNIT_CUSTOM" ]; then
+  pass "--unit-out writes unit file"
+else
+  fail "--unit-out should write unit file"
+fi
+
+XDG_UNIT_DIR="$TMP/xdg-cfg"
+DRY_INSTALL=$(XDG_CONFIG_HOME="$XDG_UNIT_DIR" "$BIN" -c "$EXAMPLE_CFG" --dry-run --install-unit render-systemd)
+assert_contains "dry-run --install-unit targets XDG_CONFIG_HOME" "# target unit: $XDG_UNIT_DIR/systemd/user/my-little-llama.service" "$DRY_INSTALL"
+if [ ! -e "$XDG_UNIT_DIR/systemd/user/my-little-llama.service" ]; then
+  pass "dry-run --install-unit does not write file"
+else
+  fail "dry-run --install-unit should not write file"
+fi
+
+XDG_CONFIG_HOME="$XDG_UNIT_DIR" "$BIN" -c "$EXAMPLE_CFG" --install-unit render-systemd >/dev/null
+if [ -f "$XDG_UNIT_DIR/systemd/user/my-little-llama.service" ]; then
+  pass "--install-unit writes under XDG_CONFIG_HOME"
+else
+  fail "--install-unit should write under XDG_CONFIG_HOME"
+fi
+
+env -u XDG_CONFIG_HOME HOME="$TMP/home-fallback" "$BIN" -c "$EXAMPLE_CFG" --install-unit render-systemd >/dev/null
+if [ -f "$TMP/home-fallback/.config/systemd/user/my-little-llama.service" ]; then
+  pass "--install-unit falls back to HOME/.config"
+else
+  fail "--install-unit should fall back to HOME/.config"
+fi
+
+if run_expect_fail 2 "$BIN" -c "$EXAMPLE_CFG" --install-unit --unit-out "$UNIT_CUSTOM" render-systemd; then
+  assert_contains "--install-unit + --unit-out exits 2" "Cannot combine --install-unit with --unit-out" "$OUT"
+else
+  fail "--install-unit + --unit-out should exit 2 (got $RC)"
+fi
+
+if run_expect_fail 2 "$BIN" -c "$EXAMPLE_CFG" render-systemd extra-pos; then
+  assert_contains "render-systemd with positional arg exits 2" "takes no positional arguments" "$OUT"
+else
+  fail "render-systemd with positional arg should exit 2 (got $RC)"
+fi
+
 printf 'Summary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

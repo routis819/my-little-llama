@@ -227,6 +227,7 @@ When `router` generates `models.ini`, the output path is chosen in this order:
 | `my-little-llama [OPTIONS] router [-- <extra>...]` | Generate `models.ini` and launch `llama-server --models-preset` |
 | `my-little-llama [OPTIONS] update [<model>]` | Explicitly update one model (or all models) via `hf` (strict mode) |
 | `my-little-llama [OPTIONS] render-preset` | Print generated `models.ini` to stdout (or write to `--preset-out`) |
+| `my-little-llama [OPTIONS] render-systemd [-- <extra>...]` | Print a `systemd --user` unit running Router Mode (or write via `--unit-out` / `--install-unit`) |
 | `my-little-llama [OPTIONS] list` | List configured models and their local cache status |
 | `my-little-llama [OPTIONS] check` | Validate config, `HF_HOME/hub`, `ld-library-paths`, and all model/`mmproj`/draft files |
 | `my-little-llama help` | Print usage help |
@@ -241,6 +242,8 @@ When `router` generates `models.ini`, the output path is chosen in this order:
 | `--no-update` | Skip the `hf` update step before `run` or `router` (offline mode) |
 | `--dry-run` | Print planned `hf`/server commands and generated preset without writing or `exec` |
 | `--preset-out PATH` | Override output path for generated `models.ini` |
+| `--unit-out PATH` | Output path for generated `systemd --user` unit (default: stdout) |
+| `--install-unit` | Write `my-little-llama.service` to `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/` |
 | `--host HOST` | Override `server.host` |
 | `--port PORT` | Override `server.port` |
 | `-h`, `--help` | Show help and exit |
@@ -272,6 +275,29 @@ my-little-llama update qwen4-35b-a3b
 ```
 
 While Router Mode is running, `llama-server` exposes `/models`, `/models/load`, and `/models/unload` to inspect or manually load and unload models.
+
+### Running as a `systemd --user` Service
+
+`render-systemd` generates a `my-little-llama.service` user unit with `ExecStart` configured for Router Mode (regenerating `models.ini` on each start) and captures `HF_HUB_CACHE` / `HF_HOME`, `PATH`, and any environment variables referenced by `ld-library-paths`:
+
+```bash
+# Preview generated unit on stdout
+my-little-llama render-systemd
+
+# Install persistently to ${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/my-little-llama.service
+my-little-llama --install-unit render-systemd
+
+# Or write to a custom user unit search path (e.g. runtime-only unit)
+my-little-llama --unit-out "$XDG_RUNTIME_DIR/systemd/user/my-little-llama.service" render-systemd
+
+# Reload and manage with systemctl --user
+systemctl --user daemon-reload
+systemctl --user enable --now my-little-llama.service
+journalctl --user -u my-little-llama.service -f
+
+# Optional: keep user services running after logout
+loginctl enable-linger "$USER"
+```
 
 ## 6. Hugging Face Updates & Local Cache Resolution
 
