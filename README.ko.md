@@ -287,14 +287,14 @@ my-little-llama render-systemd
 
 # 영구 사용자 유닛 경로(${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/my-little-llama.service)에 설치
 my-little-llama --install-unit render-systemd
-
-# 또는 systemd.unit(5)의 다른 사용자 유닛 경로에 직접 생성 (예: 런타임 전용)
-my-little-llama --unit-out "$XDG_RUNTIME_DIR/systemd/user/my-little-llama.service" render-systemd
-
-# systemd 사용자 데몬 반영 및 서비스 제어
 systemctl --user daemon-reload
 systemctl --user enable --now my-little-llama.service
 journalctl --user -u my-little-llama.service -f
+
+# 또는 런타임 전용 유닛으로 다른 사용자 유닛 경로에 직접 생성
+my-little-llama --unit-out "$XDG_RUNTIME_DIR/systemd/user/my-little-llama.service" render-systemd
+systemctl --user daemon-reload
+systemctl --user start my-little-llama.service   # 또는: systemctl --user enable --runtime --now my-little-llama.service
 
 # 선택: 로그아웃 후에도 서비스 유지
 loginctl enable-linger "$USER"

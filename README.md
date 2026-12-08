@@ -286,14 +286,14 @@ my-little-llama render-systemd
 
 # Install persistently to ${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/my-little-llama.service
 my-little-llama --install-unit render-systemd
-
-# Or write to a custom user unit search path (e.g. runtime-only unit)
-my-little-llama --unit-out "$XDG_RUNTIME_DIR/systemd/user/my-little-llama.service" render-systemd
-
-# Reload and manage with systemctl --user
 systemctl --user daemon-reload
 systemctl --user enable --now my-little-llama.service
 journalctl --user -u my-little-llama.service -f
+
+# Or write a runtime-only unit to a custom user unit search path
+my-little-llama --unit-out "$XDG_RUNTIME_DIR/systemd/user/my-little-llama.service" render-systemd
+systemctl --user daemon-reload
+systemctl --user start my-little-llama.service   # or: systemctl --user enable --runtime --now my-little-llama.service
 
 # Optional: keep user services running after logout
 loginctl enable-linger "$USER"
