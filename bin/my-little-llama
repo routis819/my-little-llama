@@ -118,27 +118,24 @@ fi
        (ascii-var-start? (string-ref name 0))
        (string-every ascii-var-char? name)))
 
-(define (expand-env-vars str)
-  "Expand $$ -> $, ${VAR}, and $VAR in STR. Exits non-zero on syntax errors or unset/empty vars."
+(define (scan-env-vars str on-literal on-var)
   (ensure-string "path string" str)
   (let ((len (string-length str)))
-    (let loop ((i 0) (chunks '()))
+    (let loop ((i 0) (acc '()))
       (if (>= i len)
-          (string-concatenate (reverse chunks))
+          (reverse acc)
           (let ((ch (string-ref str i)))
             (if (not (char=? ch #\$))
                 (let ((next-dollar (string-index str #\$ (+ i 1))))
                   (if next-dollar
-                      (loop next-dollar
-                            (cons (substring str i next-dollar) chunks))
-                      (loop len
-                            (cons (substring str i len) chunks))))
+                      (loop next-dollar (on-literal (substring str i next-dollar) acc))
+                      (loop len (on-literal (substring str i len) acc))))
                 (let ((next (+ i 1)))
                   (cond
                     ((>= next len)
                      (die "Trailing '$' in value: ~s" str))
                     ((char=? (string-ref str next) #\$)
-                     (loop (+ next 1) (cons "$" chunks)))
+                     (loop (+ next 1) (on-literal "$" acc)))
                     ((char=? (string-ref str next) #\{)
                      (let ((close (string-index str #\} (+ next 1))))
                        (unless close
@@ -146,17 +143,31 @@ fi
                        (let ((var (substring str (+ next 1) close)))
                          (unless (valid-var-name? var)
                            (die "Invalid environment variable name '${~a}' in: ~s" var str))
-                         (loop (+ close 1)
-                               (cons (require-env var) chunks)))))
+                         (loop (+ close 1) (on-var var acc)))))
                     ((ascii-var-start? (string-ref str next))
                      (let scan ((end (+ next 1)))
                        (if (and (< end len)
                                 (ascii-var-char? (string-ref str end)))
                            (scan (+ end 1))
                            (let ((var (substring str next end)))
-                             (loop end (cons (require-env var) chunks))))))
+                             (loop end (on-var var acc))))))
                     (else
                      (die "Invalid '$' reference in value: ~s" str))))))))))
+
+(define (expand-env-vars str)
+  "Expand $$ -> $, ${VAR}, and $VAR in STR. Exits non-zero on syntax errors or unset/empty vars."
+  (string-concatenate
+   (scan-env-vars str
+                  (lambda (lit acc) (cons lit acc))
+                  (lambda (var acc) (cons (require-env var) acc)))))
+
+(define (collect-env-var-names str)
+  "Return unique environment variable names referenced in STR in order of appearance."
+  (delete-duplicates
+   (scan-env-vars str
+                  (lambda (_lit acc) acc)
+                  (lambda (var acc) (cons var acc)))
+   string=?))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Path & filesystem helpers
@@ -740,6 +751,171 @@ fi
                    "\n")))
 
 ;;; ---------------------------------------------------------------------------
+;;; systemd user unit rendering
+
+(define (resolve-systemd-user-unit-path)
+  (cond
+    ((getenv-nonempty "XDG_CONFIG_HOME")
+     => (lambda (xdg) (string-append xdg "/systemd/user/my-little-llama.service")))
+    ((getenv-nonempty "HOME")
+     => (lambda (home) (string-append home "/.config/systemd/user/my-little-llama.service")))
+    (else
+     (die "Cannot determine systemd user unit path: pass --unit-out or set XDG_CONFIG_HOME or HOME"))))
+
+(define (resolve-existing-abs-path path)
+  (let ((parts (string-split path #\/)))
+    (cond
+      ((and (string-prefix? "/" path)
+            (not (member "." parts))
+            (not (member ".." parts)))
+       path)
+      ((and (not (string-index path #\/))
+            (not (file-exists? path)))
+       (let ((found (find-executable path)))
+         (canonicalize-path (or found path))))
+      (else
+       (canonicalize-path path)))))
+
+(define (resolve-output-abs-path path)
+  (if (string-prefix? "/" path)
+      path
+      (string-append (getcwd) "/" path)))
+
+(define (systemd-check-single-line! who str)
+  (when (or (string-index str #\newline)
+            (string-index str #\return))
+    (die "~a cannot contain newline characters for systemd unit output: ~s" who str)))
+
+(define (systemd-escape-env-assignment key val)
+  (systemd-check-single-line! (format #f "systemd environment key ~s" key) key)
+  (systemd-check-single-line! (format #f "systemd environment ~a" key) val)
+  (let* ((raw (string-append key "=" val))
+         (escaped
+          (string-concatenate
+           (map (lambda (ch)
+                  (case ch
+                    ((#\\) "\\\\")
+                    ((#\") "\\\"")
+                    ((#\%) "%%")
+                    (else (string ch))))
+                (string->list raw)))))
+    (string-append "Environment=\"" escaped "\"")))
+
+(define (systemd-quote-exec-arg str)
+  (systemd-check-single-line! "systemd ExecStart argument" str)
+  (let ((safe-char?
+         (lambda (c)
+           (or (ascii-var-char? c)
+               (memv c '(#\. #\/ #\: #\= #\, #\- #\_ #\@ #\+))))))
+    (if (and (not (string-null? str))
+             (string-every safe-char? str))
+        str
+        (let ((escaped
+               (string-concatenate
+                (map (lambda (ch)
+                       (case ch
+                         ((#\\) "\\\\")
+                         ((#\") "\\\"")
+                         ((#\%) "%%")
+                         ((#\$) "$$")
+                         (else (string ch))))
+                     (string->list str)))))
+          (string-append "\"" escaped "\"")))))
+
+(define (collect-systemd-env-pairs cfg)
+  (let* ((base-vars
+          (append-map
+           (lambda (name)
+             (let ((val (getenv-nonempty name)))
+               (if val (list (cons name val)) '())))
+           '("HF_HUB_CACHE" "HF_HOME" "PATH")))
+         (raw-paths (assoc-ref cfg 'ld-library-paths '()))
+         (_check (begin
+                   (check-not-quoted! "ld-library-paths" raw-paths)
+                   (unless (list? raw-paths)
+                     (die "'ld-library-paths' must be a list of strings"))))
+         (ref-vars
+          (delete-duplicates
+           (append-map
+            (lambda (p)
+              (collect-env-var-names (ensure-nonempty-string "ld-library-paths entry" p)))
+            raw-paths)
+           string=?))
+         (extra-vars
+          (filter-map
+           (lambda (name)
+             (if (member name '("HOME" "PATH" "HF_HOME" "HF_HUB_CACHE"))
+                 #f
+                 (cons name (require-env name))))
+           ref-vars)))
+    (append base-vars extra-vars)))
+
+(define (render-systemd-unit cfg prog-path config-path no-mmproj? no-draft? no-update? preset-out host port extra-args)
+  (let* ((abs-prog (resolve-existing-abs-path prog-path))
+         (abs-cfg (resolve-existing-abs-path config-path))
+         (exec-argv
+          (append
+           (list abs-prog "-c" abs-cfg)
+           (if no-mmproj? (list "--no-mmproj") '())
+           (if no-draft? (list "--no-draft") '())
+           (if no-update? (list "--no-update") '())
+           (if preset-out
+               (list "--preset-out"
+                     (resolve-output-abs-path (ensure-nonempty-string "--preset-out" preset-out)))
+               '())
+           (if host (list "--host" (ensure-nonempty-string "--host" host)) '())
+           (if port (list "--port" (ensure-nonempty-string "--port" port)) '())
+           (list "router")
+           (if (null? extra-args) '() (cons "--" extra-args))))
+         (exec-line (string-join (map systemd-quote-exec-arg exec-argv) " "))
+         (env-lines (map (lambda (pair)
+                           (systemd-escape-env-assignment (car pair) (cdr pair)))
+                         (collect-systemd-env-pairs cfg))))
+    (string-join
+     (append
+      (list
+       "# systemd user service unit for my-little-llama (Router Mode)"
+       "#"
+       "# Recommended user unit paths (see systemd.unit(5)):"
+       "#   Persistent: ${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/my-little-llama.service"
+       "#   Runtime:    $XDG_RUNTIME_DIR/systemd/user/my-little-llama.service"
+       "#"
+       "# Usage:"
+       "#   my-little-llama --install-unit render-systemd"
+       "#   systemctl --user daemon-reload"
+       "#   systemctl --user enable --now my-little-llama.service"
+       "#   systemctl --user status my-little-llama.service"
+       "#   journalctl --user -u my-little-llama.service -f"
+       "#   loginctl enable-linger \"$USER\"   # keep running after logout"
+       ""
+       "[Unit]"
+       "Description=my-little-llama (llama-server Router Mode)"
+       "Documentation=https://github.com/routis819/my-little-llama"
+       "After=network-online.target"
+       "Wants=network-online.target"
+       ""
+       "[Service]"
+       "# my-little-llama updates/renders models.ini and execs into llama-server."
+       "Type=simple"
+       "# systemd --user does not source shell profiles; keep cache/PATH/config vars explicit.")
+      env-lines
+      (list
+       "# Optional GPU/driver env vars (uncomment as needed):"
+       "# Environment=\"HSA_OVERRIDE_GFX_VERSION=11.0.0\""
+       "# Router Mode regenerates models.ini on each start/restart."
+       "# To serve a single fixed model instead, replace 'router' with 'run <model>'."
+       (string-append "ExecStart=" exec-line)
+       "Restart=on-failure"
+       "RestartSec=5"
+       "# Allow llama-server time to cleanly release GPU VRAM on stop/restart."
+       "TimeoutStopSec=30"
+       ""
+       "[Install]"
+       "WantedBy=default.target"
+       ""))
+     "\n")))
+
+;;; ---------------------------------------------------------------------------
 ;;; Execution & environment setup
 
 (define (compute-ld-library-path cfg)
@@ -829,6 +1005,7 @@ fi
   ~a [OPTIONS] router [-- <extra-llama-server-args>...]
   ~a [OPTIONS] update [<model>]
   ~a [OPTIONS] render-preset
+  ~a [OPTIONS] render-systemd [-- <extra-llama-server-args>...]
   ~a [OPTIONS] list
   ~a [OPTIONS] check
   ~a help
@@ -844,12 +1021,15 @@ Options:
   --preset-out PATH       Output path for generated models.ini
                           (default: $XDG_RUNTIME_DIR, $XDG_CACHE_HOME, or
                           $HOME/.cache under my-little-llama/models.ini)
+  --unit-out PATH         Output path for generated systemd user unit (default: stdout)
+  --install-unit          Write unit to $XDG_CONFIG_HOME or $HOME/.config under
+                          systemd/user/my-little-llama.service
   --host HOST             Override server.host
   --port PORT             Override server.port
   -h, --help              Show this help message
 "
           %prog-name %prog-name %prog-name %prog-name
-          %prog-name %prog-name %prog-name %prog-name))
+          %prog-name %prog-name %prog-name %prog-name %prog-name))
 
 (define (parse-cli args)
   (let ((config-path #f)
@@ -858,6 +1038,8 @@ Options:
         (no-update? #f)
         (dry-run? #f)
         (preset-out #f)
+        (unit-out #f)
+        (install-unit? #f)
         (host #f)
         (port #f)
         (help? #f)
@@ -873,8 +1055,8 @@ Options:
               (substring arg (+ idx 1)))))
     (let loop ((xs args))
       (if (null? xs)
-          (values config-path no-mmproj? no-draft? no-update? dry-run? preset-out host port help?
-                  (reverse pos) extra)
+          (values config-path no-mmproj? no-draft? no-update? dry-run? preset-out
+                  unit-out install-unit? host port help? (reverse pos) extra)
           (let ((arg (car xs))
                 (rest (cdr xs)))
             (cond
@@ -907,6 +1089,15 @@ Options:
                (loop (cdr rest)))
               ((string-prefix? "--preset-out=" arg)
                (set! preset-out (cdr (split-eq arg)))
+               (loop rest))
+              ((string=? arg "--unit-out")
+               (set! unit-out (need-arg arg rest))
+               (loop (cdr rest)))
+              ((string-prefix? "--unit-out=" arg)
+               (set! unit-out (cdr (split-eq arg)))
+               (loop rest))
+              ((string=? arg "--install-unit")
+               (set! install-unit? #t)
                (loop rest))
               ((string=? arg "--host")
                (set! host (need-arg arg rest))
@@ -1034,6 +1225,30 @@ Options:
             (lambda (port) (put-string port ini-text))))
         (display ini-text))))
 
+(define (cmd-render-systemd cfg prog-path config-path no-mmproj? no-draft? no-update?
+                            dry-run? preset-out unit-out install-unit? host port extra-args)
+  (when (and install-unit? unit-out)
+    (cli-error "Cannot combine --install-unit with --unit-out"))
+  (let* ((target-path
+          (cond
+            (unit-out (ensure-nonempty-string "--unit-out" unit-out))
+            (install-unit? (resolve-systemd-user-unit-path))
+            (else #f)))
+         (unit-text
+          (render-systemd-unit cfg prog-path config-path
+                               no-mmproj? no-draft? no-update?
+                               preset-out host port extra-args)))
+    (if target-path
+        (if dry-run?
+            (format #t "# target unit: ~a~%~a" target-path unit-text)
+            (begin
+              (ensure-directory (dirname target-path))
+              (call-with-output-file target-path
+                (lambda (port) (put-string port unit-text)))
+              (format #t "Wrote systemd user unit: ~a~%Next steps:~%  systemctl --user daemon-reload~%  systemctl --user enable --now ~a~%"
+                      target-path (basename target-path))))
+        (display unit-text))))
+
 (define (cmd-list cfg hub-dir no-mmproj? no-draft?)
   (let ((models (assoc-ref cfg 'models '())))
     (for-each
@@ -1092,7 +1307,8 @@ Options:
   (let ((major (or (string->number (major-version)) 0)))
     (when (< major 3)
       (die "GNU Guile 3.0 or newer is required (found version ~a)" (version))))
-  (let-values (((cli-config no-mmproj? no-draft? no-update? dry-run? preset-out host port help? pos extra-args)
+  (let-values (((cli-config no-mmproj? no-draft? no-update? dry-run? preset-out
+                            unit-out install-unit? host port help? pos extra-args)
                 (parse-cli (cdr args))))
     (cond
       (help?
@@ -1128,6 +1344,12 @@ Options:
             (unless (null? rest)
               (cli-error "'render-preset' takes no positional arguments"))
             (cmd-render-preset cfg (require-hf-hub-dir hub-path) no-mmproj? no-draft? dry-run? preset-out))
+           ((string=? cmd "render-systemd")
+            (unless (null? rest)
+              (cli-error "'render-systemd' takes no positional arguments"))
+            (cmd-render-systemd cfg (car args) config-path
+                                no-mmproj? no-draft? no-update? dry-run?
+                                preset-out unit-out install-unit? host port extra-args))
            ((string=? cmd "list")
             (unless (null? rest)
               (cli-error "'list' takes no positional arguments"))

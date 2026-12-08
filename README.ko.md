@@ -228,6 +228,7 @@ export HF_HOME=/path/to/huggingface-cache
 | `my-little-llama [OPTIONS] router [-- <extra>...]` | `models.ini`를 생성한 뒤 `llama-server --models-preset` 모드로 실행 |
 | `my-little-llama [OPTIONS] update [<model>]` | `hf` CLI로 특정 모델(생략 시 전체 모델)을 명시적으로 업데이트 (엄격 모드) |
 | `my-little-llama [OPTIONS] render-preset` | 생성될 `models.ini` 내용을 표준 출력(또는 `--preset-out` 파일)으로 렌더링 |
+| `my-little-llama [OPTIONS] render-systemd [-- <extra>...]` | Router Mode로 실행하는 `systemd --user` 유닛을 표준 출력(또는 `--unit-out` / `--install-unit` 파일)으로 생성 |
 | `my-little-llama [OPTIONS] list` | 설정된 모델 목록과 현재 로컬 캐시 상태 출력 |
 | `my-little-llama [OPTIONS] check` | 설정 파일, `HF_HOME/hub`, `ld-library-paths`, 모든 모델/`mmproj`/draft 파일 검증 |
 | `my-little-llama help` | 도움말 출력 |
@@ -242,6 +243,8 @@ export HF_HOME=/path/to/huggingface-cache
 | `--no-update` | `run`/`router` 시작 전 `hf` 업데이트 시도를 건너뜀 (오프라인 실행) |
 | `--dry-run` | 실제 파일 쓰기, `hf` 실행, `llama-server` `exec` 없이 실행 예정 명령과 프리셋을 출력 |
 | `--preset-out PATH` | `router` / `render-preset`에서 생성할 `models.ini` 경로 지정 |
+| `--unit-out PATH` | `render-systemd`로 생성할 유닛 파일 출력 경로 지정 (기본값: stdout) |
+| `--install-unit` | `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/my-little-llama.service`에 유닛 파일 생성 |
 | `--host HOST` | `server.host` 오버라이드 |
 | `--port PORT` | `server.port` 오버라이드 |
 | `-h`, `--help` | 도움말 출력 후 종료 |
@@ -273,6 +276,29 @@ my-little-llama update qwen4-35b-a3b
 ```
 
 Router Mode 실행 중에는 `llama-server`의 `/models`, `/models/load`, `/models/unload` 엔드포인트를 통해 모델 상태를 조회하거나 수동으로 로드/언로드할 수 있습니다.
+
+### `systemd --user` 서비스로 실행하기
+
+`render-systemd`는 Router Mode로 실행되는 `my-little-llama.service` 사용자 유닛을 생성합니다. `systemd --user`는 셸 프로파일을 읽지 않으므로 현재 환경의 `HF_HUB_CACHE` / `HF_HOME`, `PATH`, 그리고 `ld-library-paths`에서 참조하는 환경변수를 `Environment=` 줄로 함께 포함합니다:
+
+```bash
+# 표준 출력으로 유닛 내용 미리보기
+my-little-llama render-systemd
+
+# 영구 사용자 유닛 경로(${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/my-little-llama.service)에 설치
+my-little-llama --install-unit render-systemd
+
+# 또는 systemd.unit(5)의 다른 사용자 유닛 경로에 직접 생성 (예: 런타임 전용)
+my-little-llama --unit-out "$XDG_RUNTIME_DIR/systemd/user/my-little-llama.service" render-systemd
+
+# systemd 사용자 데몬 반영 및 서비스 제어
+systemctl --user daemon-reload
+systemctl --user enable --now my-little-llama.service
+journalctl --user -u my-little-llama.service -f
+
+# 선택: 로그아웃 후에도 서비스 유지
+loginctl enable-linger "$USER"
+```
 
 ## 6. Hugging Face 업데이트 및 로컬 캐시 해석 동작
 
