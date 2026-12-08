@@ -84,10 +84,13 @@ fi
 (define (quoted-form? x)
   (and (pair? x) (eq? (car x) 'quote)))
 
-(define (ensure-alist who val)
+(define (check-not-quoted! who val)
   (when (quoted-form? val)
     (die "~a uses quoted form ~s; config.scm is read as data, so omit leading \"'\""
-         who val))
+         who val)))
+
+(define (ensure-alist who val)
+  (check-not-quoted! who val)
   (unless (alist? val)
     (die "~a must be an association list" who))
   val)
@@ -420,17 +423,18 @@ fi
          (if (not snap-ok?)
              (fail rev-or-err)
              (let-values (((m-ok? model-or-err)
-                           (probe-file-in-snapshot snapshot-dir model-file))
-                          ((mm-ok? mm-or-err)
-                           (probe-optional-file snapshot-dir mmproj-file no-mmproj?))
-                          ((dr-ok? dr-or-err)
-                           (probe-optional-file snapshot-dir draft-file no-draft?)))
-               (cond
-                 ((not m-ok?) (fail model-or-err))
-                 ((not mm-ok?) (fail mm-or-err))
-                 ((not dr-ok?) (fail dr-or-err))
-                 (else
-                  (values #t rev-or-err snapshot-dir model-or-err mm-or-err dr-or-err))))))))))
+                           (probe-file-in-snapshot snapshot-dir model-file)))
+               (if (not m-ok?)
+                   (fail model-or-err)
+                   (let-values (((mm-ok? mm-or-err)
+                                 (probe-optional-file snapshot-dir mmproj-file no-mmproj?)))
+                     (if (not mm-ok?)
+                         (fail mm-or-err)
+                         (let-values (((dr-ok? dr-or-err)
+                                       (probe-optional-file snapshot-dir draft-file no-draft?)))
+                           (if (not dr-ok?)
+                               (fail dr-or-err)
+                               (values #t rev-or-err snapshot-dir model-or-err mm-or-err dr-or-err)))))))))))))
 
 (define (resolve-model-files hub-dir model-key model-spec no-mmproj? no-draft?)
   (let-values (((ok? rev-or-err snapshot-dir model-path mmproj-path draft-path)
@@ -479,6 +483,7 @@ fi
 
 (define (model-hf-include-patterns model-spec no-mmproj? no-draft?)
   (let ((custom (assoc-ref model-spec 'hf-include #f)))
+    (check-not-quoted! "hf-include" custom)
     (if (and custom (not (option-unset? custom)))
         (begin
           (unless (and (list? custom) (not (null? custom)))
@@ -594,15 +599,14 @@ fi
 (define (option-unset? v)
   (or (eq? v #f) (eq? v 'none) (eq? v 'null)))
 
-(define %ini-comma-join-keys '("override-tensor"))
+(define %ini-comma-join-keys
+  '("override-tensor" "override-tensor-draft" "spec-draft-override-tensor"))
 
 (define (scalar->string key v)
+  (check-not-quoted! (format #f "Option ~s" key) v)
   (cond
     ((string? v) v)
     ((number? v) (number->string v))
-    ((quoted-form? v)
-     (die "Option ~s uses quoted form ~s; config.scm is read as data, so omit leading \"'\""
-          key v))
     (else (die "Option ~s has unsupported value ~s (expected string, number, boolean, or list)"
                key v))))
 
@@ -742,6 +746,7 @@ fi
   (let* ((raw-paths (assoc-ref cfg 'ld-library-paths '()))
          (path-list
           (begin
+            (check-not-quoted! "ld-library-paths" raw-paths)
             (unless (list? raw-paths)
               (die "'ld-library-paths' must be a list of strings"))
             (map (lambda (p)
@@ -927,8 +932,10 @@ Options:
    (if port (list (cons 'port (ensure-nonempty-string "--port" port))) '())))
 
 (define (auto-update-enabled? cfg no-update?)
-  (and (not no-update?)
-       (not (option-unset? (assoc-ref cfg 'auto-update #t)))))
+  (let ((val (assoc-ref cfg 'auto-update #t)))
+    (check-not-quoted! "auto-update" val)
+    (and (not no-update?)
+         (not (option-unset? val)))))
 
 (define (cmd-run cfg hub-path model-key no-mmproj? no-draft? no-update? dry-run? cli-overrides extra-args)
   (let* ((models (assoc-ref cfg 'models '()))
@@ -1049,6 +1056,7 @@ Options:
         (models (assoc-ref cfg 'models '())))
     (format #t "config: ~a [OK]~%" config-path)
     (format #t "HF hub: ~a [OK]~%" hub-dir)
+    (check-not-quoted! "ld-library-paths" ld-paths)
     (unless (list? ld-paths)
       (die "'ld-library-paths' must be a list of strings"))
     (for-each
@@ -1099,6 +1107,7 @@ Options:
       (else
        (let* ((config-path (resolve-config-path cli-config))
               (cfg (load-config config-path))
+              (hub-path (resolve-hf-hub-path))
               (cli-overrides (make-cli-overrides host port))
               (cmd (car pos))
               (rest (cdr pos)))
@@ -1106,11 +1115,11 @@ Options:
            ((string=? cmd "run")
             (when (not (= (length rest) 1))
               (cli-error "'run' requires exactly one <model> argument"))
-            (cmd-run cfg (resolve-hf-hub-path) (car rest) no-mmproj? no-draft? no-update? dry-run? cli-overrides extra-args))
+            (cmd-run cfg hub-path (car rest) no-mmproj? no-draft? no-update? dry-run? cli-overrides extra-args))
            ((string=? cmd "router")
             (unless (null? rest)
               (cli-error "'router' takes no positional arguments"))
-            (cmd-router cfg (resolve-hf-hub-path) no-mmproj? no-draft? no-update? dry-run? preset-out cli-overrides extra-args))
+            (cmd-router cfg hub-path no-mmproj? no-draft? no-update? dry-run? preset-out cli-overrides extra-args))
            ((string=? cmd "update")
             (when (> (length rest) 1)
               (cli-error "'update' takes at most one <model> argument"))
@@ -1118,17 +1127,17 @@ Options:
            ((string=? cmd "render-preset")
             (unless (null? rest)
               (cli-error "'render-preset' takes no positional arguments"))
-            (cmd-render-preset cfg (require-hf-hub-dir (resolve-hf-hub-path)) no-mmproj? no-draft? dry-run? preset-out))
+            (cmd-render-preset cfg (require-hf-hub-dir hub-path) no-mmproj? no-draft? dry-run? preset-out))
            ((string=? cmd "list")
             (unless (null? rest)
               (cli-error "'list' takes no positional arguments"))
-            (cmd-list cfg (require-hf-hub-dir (resolve-hf-hub-path)) no-mmproj? no-draft?))
+            (cmd-list cfg (require-hf-hub-dir hub-path) no-mmproj? no-draft?))
            ((string=? cmd "check")
             (unless (null? rest)
               (cli-error "'check' takes no positional arguments"))
-            (cmd-check cfg config-path (require-hf-hub-dir (resolve-hf-hub-path)) no-mmproj? no-draft?))
+            (cmd-check cfg config-path (require-hf-hub-dir hub-path) no-mmproj? no-draft?))
            ((and (null? rest)
                  (assoc cmd (assoc-ref cfg 'models '())))
-            (cmd-run cfg (resolve-hf-hub-path) cmd no-mmproj? no-draft? no-update? dry-run? cli-overrides extra-args))
+            (cmd-run cfg hub-path cmd no-mmproj? no-draft? no-update? dry-run? cli-overrides extra-args))
            (else
             (cli-error "Unknown subcommand or model: ~a" cmd))))))))
