@@ -117,7 +117,7 @@ When `router` generates `models.ini`, the output path is chosen in this order:
 | `#t` | `--<key>` | `<key> = true` |
 | `#f`, `none`, `null` | Omitted (unsets an inherited `defaults` key) | Omitted from section (prevents `[*]` promotion for that key) |
 | string or number | `--<key> <value>` | `<key> = <value>` |
-| list `(a b ...)` | `--<key> a --<key> b ...` | Single-element `(a)` emits `<key> = a`; `override-tensor` joins elements as `<key> = a,b`; other multi-element lists fail with an error (since `llama.cpp` INI overwrites duplicate keys) |
+| list `(a b ...)` | `--<key> a --<key> b ...` | Single-element `(a)` emits `<key> = a`; `override-tensor`, `override-tensor-draft`, and `spec-draft-override-tensor` join elements as `<key> = a,b`; other multi-element lists fail with an error (since `llama.cpp` INI overwrites duplicate keys) |
 
 ### Example `config.scm`
 

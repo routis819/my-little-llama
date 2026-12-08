@@ -285,13 +285,65 @@ else
   fail "ambiguous filename should exit 1"
 fi
 
-# 7. Strict update vs best-effort run exit codes
+# 7. Strict update vs best-effort run exit codes & HF_HOME check
 mkdir -p "$TMP/empty-bin"
 if run_expect_fail 127 env PATH="$TMP/empty-bin:/usr/bin:/bin" "$BIN" -c "$EXAMPLE_CFG" update qwen4-35b-a3b; then
   pass "strict update exits 127 when hf missing"
 else
   fail "strict update should exit 127 when hf missing (got $RC)"
 fi
+
+if run_expect_fail 1 env -u HF_HOME -u HF_HUB_CACHE "$BIN" -c "$EXAMPLE_CFG" update qwen4-35b-a3b; then
+  assert_contains "update fails when HF_HOME and HF_HUB_CACHE unset" "HF_HOME" "$OUT"
+else
+  fail "update without HF_HOME or HF_HUB_CACHE should exit 1 (got $RC)"
+fi
+
+# 8. Quoted forms on top-level keys (auto-update, ld-library-paths)
+cat > "$TMP/quoted-auto-update.scm" <<'EOF'
+((auto-update . '#f)
+ (models
+  ("m1"
+   (hf-repo . "unsloth/gemma-4-26B-A4B-it-GGUF")
+   (model-file . "gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf"))))
+EOF
+if run_expect_fail 1 "$BIN" -c "$TMP/quoted-auto-update.scm" --dry-run m1; then
+  assert_contains "quoted auto-update '#f rejected cleanly" "omit leading" "$OUT"
+else
+  fail "quoted auto-update '#f should exit 1"
+fi
+
+cat > "$TMP/quoted-ld.scm" <<'EOF'
+((ld-library-paths . '())
+ (models
+  ("m1"
+   (hf-repo . "unsloth/gemma-4-26B-A4B-it-GGUF")
+   (model-file . "gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf"))))
+EOF
+if run_expect_fail 1 "$BIN" -c "$TMP/quoted-ld.scm" --no-update --dry-run m1; then
+  assert_contains "quoted ld-library-paths '() rejected in run" "omit leading" "$OUT"
+else
+  fail "quoted ld-library-paths '() in run should exit 1"
+fi
+if run_expect_fail 1 "$BIN" -c "$TMP/quoted-ld.scm" check; then
+  assert_contains "quoted ld-library-paths '() rejected in check" "omit leading" "$OUT"
+else
+  fail "quoted ld-library-paths '() in check should exit 1"
+fi
+
+# 9. Comma-joined draft tensor override aliases in render-preset
+cat > "$TMP/draft-ot.scm" <<'EOF'
+((models
+  ("m1"
+   (hf-repo . "unsloth/gemma-4-26B-A4B-it-GGUF")
+   (model-file . "gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf")
+   (options
+    (override-tensor-draft . ("blk\\.0\\.ffn=CPU" "blk\\.1\\.ffn=CPU"))
+    (spec-draft-override-tensor . ("blk\\.2\\.ffn=CPU" "blk\\.3\\.ffn=CPU"))))))
+EOF
+DRAFT_OT_INI=$("$BIN" -c "$TMP/draft-ot.scm" render-preset)
+assert_contains "render-preset comma-joins override-tensor-draft" 'override-tensor-draft = blk\.0\.ffn=CPU,blk\.1\.ffn=CPU' "$DRAFT_OT_INI"
+assert_contains "render-preset comma-joins spec-draft-override-tensor" 'spec-draft-override-tensor = blk\.2\.ffn=CPU,blk\.3\.ffn=CPU' "$DRAFT_OT_INI"
 
 printf 'Summary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

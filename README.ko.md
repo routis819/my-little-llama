@@ -118,7 +118,7 @@ export HF_HOME=/path/to/huggingface-cache
 | `#t` | `--<key>` | `<key> = true` |
 | `#f`, `none`, `null` | 생략 (`defaults` 값 해제 용도) | 해당 모델 섹션에서 생략 (`defaults` 항목이면 `[*]` 승격 제외) |
 | 문자열 또는 숫자 | `--<key> <value>` | `<key> = <value>` |
-| 리스트 `(a b ...)` | `--<key> a --<key> b ...` | 원소 1개 `(a)`는 `<key> = a`; `override-tensor`는 `<key> = a,b`로 쉼표 결합; 그 외 2개 이상 리스트는 오류 종료 (`llama.cpp` INI가 중복 키를 덮어쓰기 때문) |
+| 리스트 `(a b ...)` | `--<key> a --<key> b ...` | 원소 1개 `(a)`는 `<key> = a`; `override-tensor`, `override-tensor-draft`, `spec-draft-override-tensor`는 `<key> = a,b`로 쉼표 결합; 그 외 2개 이상 리스트는 오류 종료 (`llama.cpp` INI가 중복 키를 덮어쓰기 때문) |
 
 ### 설정 예제
 
