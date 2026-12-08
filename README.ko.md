@@ -55,7 +55,8 @@ export HF_HOME=/path/to/huggingface-cache
 
 | 변수 | 용도 | 미설정 시 동작 |
 | --- | --- | --- |
-| `HF_HOME` | Hugging Face 캐시 루트 (`$HF_HOME/hub` 포함) | 즉시 exit `1` |
+| `HF_HUB_CACHE` | Hugging Face hub 디렉터리 직접 지정 (선택, `HF_HOME`보다 우선) | 미설정 시 `$HF_HOME/hub` 사용 |
+| `HF_HOME` | Hugging Face 캐시 루트 (`$HF_HOME/hub` 포함, `HF_HUB_CACHE` 미설정 시 필수) | 즉시 exit `1` |
 | `config.scm` / `ld-library-paths` 내부 `$VAR` 또는 `${VAR}` | 예: `"$HOME/.local/lib"` (`$$`는 리터럴 `$`로 이스케이프) | 해당 변수가 비어 있거나 미설정이면 exit `1` |
 
 ### 설정 파일 탐색 순서 (`config.scm`)
@@ -88,10 +89,10 @@ export HF_HOME=/path/to/huggingface-cache
 | `binary` | 문자열 | `"llama-server"` | 실행할 `llama-server` 바이너리명 또는 경로 |
 | `hf-binary` | 문자열 | `"hf"` | Hugging Face CLI 바이너리명 또는 경로 |
 | `auto-update` | 불리언 | `#t` | `run`/`router` 시작 시 `hf`로 자동 업데이트 시도 여부 (`#f`면 비활성화) |
-| `ld-library-paths` | 문자열 리스트 | `'()` | `LD_LIBRARY_PATH` 앞에 추가할 디렉터리 목록 (`$VAR` 확장 지원) |
-| `server` | alist | `'()` | `run`과 `router` 모두에 공통 적용되는 서버 플래그 (`host`, `port`, `timeout`, `metrics`, `no-webui` 등) |
-| `router` | alist | `'()` | `router` 실행 시 추가로 전달되는 플래그 (`models-max`, `sleep-idle-seconds` 등) |
-| `defaults` | alist | `'()` | 모든 모델에 공통 적용되는 모델 실행 옵션. `render-preset`/`router`에서는 모든 모델이 공유하는 항목만 `[*]` 전역 섹션으로 승격됨 |
+| `ld-library-paths` | 문자열 리스트 | `()` | `LD_LIBRARY_PATH` 앞에 추가할 디렉터리 목록 (`$VAR` 확장 지원) |
+| `server` | alist | `()` | `run`과 `router` 모두에 공통 적용되는 서버 플래그 (`host`, `port`, `timeout`, `metrics`, `no-webui` 등) |
+| `router` | alist | `()` | `router` 실행 시 추가로 전달되는 플래그 (`models-max`, `sleep-idle-seconds` 등) |
+| `defaults` | alist | `()` | 모든 모델에 공통 적용되는 모델 실행 옵션. `render-preset`/`router`에서는 모든 모델이 공유하는 항목만 `[*]` 전역 섹션으로 승격됨 |
 | `models` | alist (필수) | 없음 | 모델 키(문자열)와 모델 설정 alist의 목록 |
 
 ### 모델별 키 (`models` 각 항목 내부)
@@ -100,24 +101,24 @@ export HF_HOME=/path/to/huggingface-cache
 | --- | --- | --- | --- |
 | 문자열 키 (car) | 문자열 | 예 | CLI에서 지정하는 모델 이름 (예: `"gemma-4-26b-a4b"`) |
 | `hf-repo` | 문자열 | 예 | Hugging Face 리포지토리 ID (`"<org>/<repo>"`) |
-| `hf-ref` | 문자열 | 아니오 | 사용할 브랜치/태그 ref 이름 (기본값: `"main"`) |
+| `hf-ref` | 문자열 | 아니오 | 사용할 브랜치/태그 ref 이름 또는 40자리 커밋 SHA (기본값: `"main"`) |
 | `model-file` | 문자열 | 예 | 스냅샷 내에서 찾을 GGUF 파일명 또는 스냅샷 기준 상대 경로(분할 모델은 `00001-of-0000N` 파일 지정) |
 | `mmproj-file` | 문자열 / `#f` | 아니오 | 멀티모달 프로젝터 GGUF 파일명 또는 상대 경로 (생략 또는 `#f`면 미사용) |
 | `model-draft-file` | 문자열 / `#f` | 아니오 | `--model-draft` / `model-draft`로 전달할 draft/MTP GGUF 파일명 또는 상대 경로 (생략 또는 `#f`면 미사용) |
-| `alias` | 문자열 | 아니오 | `llama-server --alias` 및 `models.ini` 섹션 이름 (미지정 시 모델 키 사용) |
+| `alias` | 문자열 | 아니오 | `llama-server --alias` 및 `models.ini`의 중복 없는 섹션 이름 (미지정 시 모델 키 사용) |
 | `hf-include` | 문자열 리스트 | 아니오 | `hf download` 시 자동 추론되는 `--include` 글로브 목록 대신 직접 지정할 패턴 목록 |
 | `options` | alist | 아니오 | 해당 모델에만 적용할 `llama-server` 옵션 (`defaults`를 덮어씀) |
 
 ### 옵션 값 매핑 규칙 (CLI 플래그 & `models.ini`)
 
-`server`, `router`, `defaults`, `options` 내부의 `(key . value)` 쌍은 다음과 같이 변환됩니다.
+`config.scm`은 코드로 평가하지 않고 `read`로 데이터만 읽으므로 `none`, `null`, `()` 앞에 `'`(quote)를 붙이지 **않아야** 합니다. `server`, `router`, `defaults`, `options` 내부의 `(key . value)` 쌍은 다음과 같이 변환됩니다.
 
 | Scheme 값 | CLI 인자 (`run` / `router`) | `models.ini` (`router` / `render-preset`) |
 | --- | --- | --- |
 | `#t` | `--<key>` | `<key> = true` |
-| `#f`, `'none`, `'null` | 생략 (`defaults` 값 해제 용도) | 해당 모델 섹션에서 생략 (`defaults` 항목이면 `[*]` 승격 제외) |
+| `#f`, `none`, `null` | 생략 (`defaults` 값 해제 용도) | 해당 모델 섹션에서 생략 (`defaults` 항목이면 `[*]` 승격 제외) |
 | 문자열 또는 숫자 | `--<key> <value>` | `<key> = <value>` |
-| 리스트 `(a b ...)` | `--<key> a --<key> b ...` | `<key> = a` 줄과 `<key> = b` 줄을 순서대로 반복 출력 |
+| 리스트 `(a b ...)` | `--<key> a --<key> b ...` | 원소 1개 `(a)`는 `<key> = a`; `override-tensor`는 `<key> = a,b`로 쉼표 결합; 그 외 2개 이상 리스트는 오류 종료 (`llama.cpp` INI가 중복 키를 덮어쓰기 때문) |
 
 ### 설정 예제
 
@@ -299,7 +300,7 @@ Router Mode 실행 중에는 `llama-server`의 `/models`, `/models/load`, `/mode
 
 ### 3) 스냅샷 파일 탐색 및 모호성 방지
 
-1. `$HF_HOME/hub/models--<org>--<repo>/refs/<hf-ref>`에서 리비전 해시 `<rev>`를 읽습니다.
+1. `<hub-dir>/models--<org>--<repo>/refs/<hf-ref>`에서 리비전 해시 `<rev>`를 읽습니다(`<hub-dir>`는 `$HF_HUB_CACHE` 또는 `$HF_HOME/hub`). `hf-ref`가 40자리 커밋 SHA면 `snapshots/<hf-ref>`를 직접 사용합니다.
 2. `snapshots/<rev>/<model-file>` 경로에 일반 파일(심볼릭 링크 대상 포함)이 바로 있으면 즉시 사용합니다.
 3. 파일명만 적혀 있고 루트에 없으면 `snapshots/<rev>` 하위 디렉터리를 재귀 탐색합니다(실제 디렉터리만 따라가며 심볼릭 링크 루프 방지).
 4. 하위 디렉터리에서 같은 이름의 파일이 2개 이상 발견되면 모호성 오류로 exit `1` 종료합니다. 이 경우 `config.scm`의 `model-file` 또는 `mmproj-file`에 `"UD-Q8_K_XL/..."`처럼 스냅샷 기준 상대 경로를 적어 해결할 수 있습니다.

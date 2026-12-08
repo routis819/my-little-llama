@@ -25,7 +25,8 @@ fi
 
 (use-modules (ice-9 format)
              (ice-9 textual-ports)
-             (srfi srfi-1))
+             (srfi srfi-1)
+             (srfi srfi-11))
 
 (define %prog-name "my-little-llama")
 
@@ -80,7 +81,13 @@ fi
     (die "~a must be a non-empty string" who))
   val)
 
+(define (quoted-form? x)
+  (and (pair? x) (eq? (car x) 'quote)))
+
 (define (ensure-alist who val)
+  (when (quoted-form? val)
+    (die "~a uses quoted form ~s; config.scm is read as data, so omit leading \"'\""
+         who val))
   (unless (alist? val)
     (die "~a must be an association list" who))
   val)
@@ -248,17 +255,20 @@ fi
        models))
     cfg))
 
-(define (resolve-hf-home)
-  (let ((hf-home (require-env "HF_HOME")))
-    (unless (directory-exists? hf-home)
-      (die "HF_HOME is not a directory: ~a" hf-home))
-    hf-home))
+(define (resolve-hf-hub-path)
+  "Resolve HF hub directory path from HF_HUB_CACHE or $HF_HOME/hub without requiring hub/ to exist yet."
+  (let ((hub-cache (getenv-nonempty "HF_HUB_CACHE")))
+    (if hub-cache
+        hub-cache
+        (let ((hf-home (require-env "HF_HOME")))
+          (unless (directory-exists? hf-home)
+            (die "HF_HOME is not a directory: ~a" hf-home))
+          (string-append hf-home "/hub")))))
 
-(define (require-hf-hub-dir hf-home)
-  (let ((hub-dir (string-append hf-home "/hub")))
-    (unless (directory-exists? hub-dir)
-      (die "Hugging Face hub directory does not exist: ~a" hub-dir))
-    hub-dir))
+(define (require-hf-hub-dir hub-dir)
+  (unless (directory-exists? hub-dir)
+    (die "Hugging Face hub directory does not exist: ~a" hub-dir))
+  hub-dir)
 
 (define (resolve-preset-out-path cli-preset-out)
   (cond
@@ -284,6 +294,22 @@ fi
        (string-index hf-repo #\/)
        (not (member ".." (string-split hf-repo #\/)))))
 
+(define (valid-hf-ref? hf-ref)
+  (and (string? hf-ref)
+       (not (string-null? (string-trim-both hf-ref)))
+       (not (string-prefix? "/" hf-ref))
+       (not (member ".." (string-split hf-ref #\/)))))
+
+(define (hex-char? ch)
+  (or (and (char>=? ch #\0) (char<=? ch #\9))
+      (and (char>=? ch #\a) (char<=? ch #\f))
+      (and (char>=? ch #\A) (char<=? ch #\F))))
+
+(define (commit-sha? s)
+  (and (string? s)
+       (= (string-length s) 40)
+       (string-every hex-char? s)))
+
 (define (repo-cache-dir hub-dir hf-repo)
   ;; HF hub converts "/" to "--" in models--org--repo.
   (let ((parts (string-split hf-repo #\/)))
@@ -293,20 +319,17 @@ fi
   (cond
     ((not (valid-hf-repo? hf-repo))
      (values #f (format #f "Invalid hf_repo ~s (expected '<org>/<repo>')" hf-repo) #f))
-    ((not (and (string? hf-ref)
-               (not (string-null? (string-trim-both hf-ref)))
-               (not (string-prefix? "/" hf-ref))
-               (not (member ".." (string-split hf-ref #\/)))))
+    ((not (valid-hf-ref? hf-ref))
      (values #f (format #f "Invalid hf_ref ~s for repo ~a" hf-ref hf-repo) #f))
     (else
      (let* ((repo-dir (repo-cache-dir hub-dir hf-repo))
-            (ref-file (string-append repo-dir "/refs/" hf-ref)))
+            (ref-file (string-append repo-dir "/refs/" hf-ref))
+            (sha-dir (and (commit-sha? hf-ref)
+                          (string-append repo-dir "/snapshots/" (string-downcase hf-ref)))))
        (cond
          ((not (directory-exists? repo-dir))
           (values #f (format #f "Model cache directory not found for ~a: ~a" hf-repo repo-dir) #f))
-         ((not (file-exists? ref-file))
-          (values #f (format #f "Ref file not found for ~a (~a): ~a" hf-repo hf-ref ref-file) #f))
-         (else
+         ((file-exists? ref-file)
           (let* ((rev (string-trim-both (call-with-input-file ref-file get-string-all)))
                  (snapshot-dir (string-append repo-dir "/snapshots/" rev)))
             (cond
@@ -316,7 +339,11 @@ fi
                (values #f (format #f "Snapshot directory not found for ~a (~a -> ~a): ~a"
                                   hf-repo hf-ref rev snapshot-dir) #f))
               (else
-               (values #t rev snapshot-dir))))))))))
+               (values #t rev snapshot-dir)))))
+         ((and sha-dir (directory-exists? sha-dir))
+          (values #t (string-downcase hf-ref) sha-dir))
+         (else
+          (values #f (format #f "Ref file not found for ~a (~a): ~a" hf-repo hf-ref ref-file) #f)))))))
 
 (define (probe-file-in-snapshot snapshot-dir target-file)
   (cond
@@ -380,42 +407,37 @@ fi
          (hf-ref (assoc-ref model-spec 'hf-ref "main"))
          (model-file (assoc-ref model-spec 'model-file #f))
          (mmproj-file (assoc-ref model-spec 'mmproj-file #f))
-         (draft-file (assoc-ref model-spec 'model-draft-file #f)))
+         (draft-file (assoc-ref model-spec 'model-draft-file #f))
+         (fail (lambda (msg) (values #f msg #f #f #f #f))))
     (cond
       ((not (and (string? hf-repo) (not (string-null? (string-trim-both hf-repo)))))
-       (values #f (format #f "Model ~a is missing 'hf-repo'" model-key) #f #f #f #f))
+       (fail (format #f "Model ~a is missing 'hf-repo'" model-key)))
       ((not (and (string? model-file) (not (string-null? (string-trim-both model-file)))))
-       (values #f (format #f "Model ~a is missing 'model-file'" model-key) #f #f #f #f))
+       (fail (format #f "Model ~a is missing 'model-file'" model-key)))
       (else
-       (call-with-values
-        (lambda () (probe-snapshot-dir hub-dir hf-repo hf-ref))
-        (lambda (snap-ok? rev-or-err snapshot-dir)
-          (if (not snap-ok?)
-              (values #f rev-or-err #f #f #f #f)
-              (call-with-values
-               (lambda () (probe-file-in-snapshot snapshot-dir model-file))
-               (lambda (m-ok? model-or-err)
-                 (if (not m-ok?)
-                     (values #f model-or-err #f #f #f #f)
-                     (call-with-values
-                      (lambda () (probe-optional-file snapshot-dir mmproj-file no-mmproj?))
-                      (lambda (mm-ok? mm-or-err)
-                        (if (not mm-ok?)
-                            (values #f mm-or-err #f #f #f #f)
-                            (call-with-values
-                             (lambda () (probe-optional-file snapshot-dir draft-file no-draft?))
-                             (lambda (dr-ok? dr-or-err)
-                               (if (not dr-ok?)
-                                   (values #f dr-or-err #f #f #f #f)
-                                   (values #t rev-or-err snapshot-dir model-or-err mm-or-err dr-or-err)))))))))))))))))
+       (let-values (((snap-ok? rev-or-err snapshot-dir)
+                     (probe-snapshot-dir hub-dir hf-repo hf-ref)))
+         (if (not snap-ok?)
+             (fail rev-or-err)
+             (let-values (((m-ok? model-or-err)
+                           (probe-file-in-snapshot snapshot-dir model-file))
+                          ((mm-ok? mm-or-err)
+                           (probe-optional-file snapshot-dir mmproj-file no-mmproj?))
+                          ((dr-ok? dr-or-err)
+                           (probe-optional-file snapshot-dir draft-file no-draft?)))
+               (cond
+                 ((not m-ok?) (fail model-or-err))
+                 ((not mm-ok?) (fail mm-or-err))
+                 ((not dr-ok?) (fail dr-or-err))
+                 (else
+                  (values #t rev-or-err snapshot-dir model-or-err mm-or-err dr-or-err))))))))))
 
 (define (resolve-model-files hub-dir model-key model-spec no-mmproj? no-draft?)
-  (call-with-values
-   (lambda () (probe-model-files hub-dir model-key model-spec no-mmproj? no-draft?))
-   (lambda (ok? rev-or-err snapshot-dir model-path mmproj-path draft-path)
-     (unless ok?
-       (die "~a" rev-or-err))
-     (values rev-or-err snapshot-dir model-path mmproj-path draft-path))))
+  (let-values (((ok? rev-or-err snapshot-dir model-path mmproj-path draft-path)
+                (probe-model-files hub-dir model-key model-spec no-mmproj? no-draft?)))
+    (unless ok?
+      (die "~a" rev-or-err))
+    (values rev-or-err snapshot-dir model-path mmproj-path draft-path)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Hugging Face Hub CLI sync (best-effort on run/router, strict on update)
@@ -501,10 +523,7 @@ fi
       (cond
         ((not (valid-hf-repo? hf-repo))
          (fail "Model ~a has missing or invalid 'hf-repo'" model-key))
-        ((not (and (string? hf-ref)
-                   (not (string-null? (string-trim-both hf-ref)))
-                   (not (string-prefix? "/" hf-ref))
-                   (not (member ".." (string-split hf-ref #\/)))))
+        ((not (valid-hf-ref? hf-ref))
          (fail "Model ~a has invalid 'hf-ref': ~s" model-key hf-ref))
         ((not (and (string? model-file) (not (string-null? (string-trim-both model-file)))))
          (fail "Model ~a is missing 'model-file'" model-key))
@@ -575,10 +594,15 @@ fi
 (define (option-unset? v)
   (or (eq? v #f) (eq? v 'none) (eq? v 'null)))
 
+(define %ini-comma-join-keys '("override-tensor"))
+
 (define (scalar->string key v)
   (cond
     ((string? v) v)
     ((number? v) (number->string v))
+    ((quoted-form? v)
+     (die "Option ~s uses quoted form ~s; config.scm is read as data, so omit leading \"'\""
+          key v))
     (else (die "Option ~s has unsupported value ~s (expected string, number, boolean, or list)"
                key v))))
 
@@ -605,6 +629,9 @@ fi
           (list (string-append "--" k)))
          ((option-unset? v)
           '())
+         ((quoted-form? v)
+          (die "Option ~s uses quoted form ~s; config.scm is read as data, so omit leading \"'\""
+               k v))
          ((list? v)
           (append-map (lambda (elem)
                         (list (string-append "--" k)
@@ -622,10 +649,23 @@ fi
        (list (format #f "~a = true" kstr)))
       ((option-unset? val)
        '())
+      ((quoted-form? val)
+       (die "Option ~s uses quoted form ~s; config.scm is read as data, so omit leading \"'\""
+            kstr val))
       ((list? val)
-       (map (lambda (elem)
-              (format #f "~a = ~a" kstr (scalar->string kstr elem)))
-            val))
+       (let ((strs (map (lambda (elem) (scalar->string kstr elem)) val)))
+         (cond
+           ((null? strs) '())
+           ((null? (cdr strs))
+            (list (format #f "~a = ~a" kstr (car strs))))
+           ((member kstr %ini-comma-join-keys)
+            (when (any (lambda (s) (string-index s #\,)) strs)
+              (die "Option ~s element cannot contain ',' when joined for models.ini: ~s"
+                   kstr strs))
+            (list (format #f "~a = ~a" kstr (string-join strs ","))))
+           (else
+            (die "Option ~s has ~a list values, which llama-server models.ini cannot represent without overwriting earlier values"
+                 kstr (length strs))))))
       (else
        (list (format #f "~a = ~a" kstr (scalar->string kstr val)))))))
 
@@ -637,7 +677,7 @@ fi
 (define (render-models-preset cfg hub-dir no-mmproj? no-draft?)
   (let* ((defaults (ensure-alist "defaults" (assoc-ref cfg 'defaults '())))
          (models (ensure-alist "models" (assoc-ref cfg 'models '())))
-         ;; Only promote default keys to [*] when no model unsets them with #f/'none/'null.
+         ;; Only promote default keys to [*] when no model unsets them with #f/none/null.
          (global-defaults
           (filter
            (lambda (entry)
@@ -652,6 +692,7 @@ fi
                                   (and pair (option-unset? (cdr pair)))))
                               models)))))
            defaults))
+         (seen-sections '())
          (sections '()))
     (when (not (null? global-defaults))
       (set! sections (cons (render-ini-section "*" global-defaults) sections)))
@@ -664,26 +705,31 @@ fi
               (section-name (if (and (string? alias-val) (not (string-null? alias-val)))
                                 alias-val
                                 model-key)))
-         (call-with-values
-          (lambda () (resolve-model-files hub-dir model-key model-spec no-mmproj? no-draft?))
-          (lambda (_rev _snapshot-dir model-path mmproj-path draft-path)
-            (let* ((merged (merge-alists defaults mopts))
-                   (filtered
-                    (filter
-                     (lambda (entry)
-                       (let ((k (car entry))
-                             (v (cdr entry)))
-                         (and (not (option-unset? v))
-                              (let ((gd (assoc k global-defaults)))
-                                (not (and gd (equal? v (cdr gd))))))))
-                     merged))
-                   (entries
-                    (append
-                     (list (cons 'model model-path))
-                     (if mmproj-path (list (cons 'mmproj mmproj-path)) '())
-                     (if draft-path (list (cons 'model-draft draft-path)) '())
-                     filtered)))
-              (set! sections (cons (render-ini-section section-name entries) sections)))))))
+         (when (string=? section-name "*")
+           (die "Model ~s cannot use reserved preset section name \"*\"" model-key))
+         (when (member section-name seen-sections)
+           (die "Duplicate preset section name ~s (model ~s collides with an earlier model/alias)"
+                section-name model-key))
+         (set! seen-sections (cons section-name seen-sections))
+         (let-values (((_rev _snapshot-dir model-path mmproj-path draft-path)
+                       (resolve-model-files hub-dir model-key model-spec no-mmproj? no-draft?)))
+           (let* ((merged (merge-alists defaults mopts))
+                  (filtered
+                   (filter
+                    (lambda (entry)
+                      (let ((k (car entry))
+                            (v (cdr entry)))
+                        (and (not (option-unset? v))
+                             (let ((gd (assoc k global-defaults)))
+                               (not (and gd (equal? v (cdr gd))))))))
+                    merged))
+                  (entries
+                   (append
+                    (list (cons 'model model-path))
+                    (if mmproj-path (list (cons 'mmproj mmproj-path)) '())
+                    (if draft-path (list (cons 'model-draft draft-path)) '())
+                    filtered)))
+             (set! sections (cons (render-ini-section section-name entries) sections))))))
      models)
     (string-append "version = 1\n\n"
                    (string-join (reverse sections) "\n\n")
@@ -884,7 +930,7 @@ Options:
   (and (not no-update?)
        (not (option-unset? (assoc-ref cfg 'auto-update #t)))))
 
-(define (cmd-run cfg hf-home model-key no-mmproj? no-draft? no-update? dry-run? cli-overrides extra-args)
+(define (cmd-run cfg hub-path model-key no-mmproj? no-draft? no-update? dry-run? cli-overrides extra-args)
   (let* ((models (assoc-ref cfg 'models '()))
          (model-spec (assoc-ref models model-key #f)))
     (unless model-spec
@@ -902,22 +948,21 @@ Options:
                     cli-overrides)))
       (when (auto-update-enabled? cfg no-update?)
         (sync-model-from-hf hf-binary model-key model-spec no-mmproj? no-draft? 'warn dry-run?))
-      (let ((hub-dir (require-hf-hub-dir hf-home)))
-        (call-with-values
-         (lambda () (resolve-model-files hub-dir model-key model-spec no-mmproj? no-draft?))
-         (lambda (_rev _snapshot-dir model-path mmproj-path draft-path)
-           (let ((argv (append
-                        (list "-m" model-path)
-                        (if mmproj-path (list "--mmproj" mmproj-path) '())
-                        (if draft-path (list "--model-draft" draft-path) '())
-                        (if (and (string? alias-val) (not (string-null? alias-val)))
-                            (list "--alias" alias-val)
-                            '())
-                        (alist->cli-args merged)
-                        extra-args)))
-             (exec-llama-server binary ld-lib-path argv dry-run?))))))))
+      (let-values (((_rev _snapshot-dir model-path mmproj-path draft-path)
+                    (resolve-model-files (require-hf-hub-dir hub-path)
+                                         model-key model-spec no-mmproj? no-draft?)))
+        (let ((argv (append
+                     (list "-m" model-path)
+                     (if mmproj-path (list "--mmproj" mmproj-path) '())
+                     (if draft-path (list "--model-draft" draft-path) '())
+                     (if (and (string? alias-val) (not (string-null? alias-val)))
+                         (list "--alias" alias-val)
+                         '())
+                     (alist->cli-args merged)
+                     extra-args)))
+          (exec-llama-server binary ld-lib-path argv dry-run?))))))
 
-(define (cmd-router cfg hf-home no-mmproj? no-draft? no-update? dry-run? preset-out cli-overrides extra-args)
+(define (cmd-router cfg hub-path no-mmproj? no-draft? no-update? dry-run? preset-out cli-overrides extra-args)
   (let* ((binary (ensure-nonempty-string "binary" (assoc-ref cfg 'binary "llama-server")))
          (hf-binary (ensure-nonempty-string "hf-binary" (assoc-ref cfg 'hf-binary "hf")))
          (ld-lib-path (compute-ld-library-path cfg))
@@ -931,7 +976,7 @@ Options:
        (lambda (m)
          (sync-model-from-hf hf-binary (car m) (cdr m) no-mmproj? no-draft? 'warn dry-run?))
        models))
-    (let* ((hub-dir (require-hf-hub-dir hf-home))
+    (let* ((hub-dir (require-hf-hub-dir hub-path))
            (ini-text (render-models-preset cfg hub-dir no-mmproj? no-draft?))
            (argv (append (list "--models-preset" preset-path)
                          (alist->cli-args merged)
@@ -990,13 +1035,12 @@ Options:
               (model-spec (ensure-alist (format #f "model ~s" model-key) (cdr m)))
               (alias-val (or (assoc-ref model-spec 'alias #f) model-key))
               (hf-repo (or (assoc-ref model-spec 'hf-repo #f) "<missing>")))
-         (call-with-values
-          (lambda () (probe-model-files hub-dir model-key model-spec no-mmproj? no-draft?))
-          (lambda (ok? rev-or-err _snapshot-dir _model-path _mmproj-path _draft-path)
-            (format #t "~a\talias=~a\trepo=~a\tstatus=~a (~a)~%"
-                    model-key alias-val hf-repo
-                    (if ok? "OK" "MISSING")
-                    (if ok? (string-append "rev=" rev-or-err) rev-or-err))))))
+         (let-values (((ok? rev-or-err _snapshot-dir _model-path _mmproj-path _draft-path)
+                       (probe-model-files hub-dir model-key model-spec no-mmproj? no-draft?)))
+           (format #t "~a\talias=~a\trepo=~a\tstatus=~a (~a)~%"
+                   model-key alias-val hf-repo
+                   (if ok? "OK" "MISSING")
+                   (if ok? (string-append "rev=" rev-or-err) rev-or-err)))))
      models)))
 
 (define (cmd-check cfg config-path hub-dir no-mmproj? no-draft?)
@@ -1004,7 +1048,7 @@ Options:
         (ld-paths (assoc-ref cfg 'ld-library-paths '()))
         (models (assoc-ref cfg 'models '())))
     (format #t "config: ~a [OK]~%" config-path)
-    (format #t "HF_HOME/hub: ~a [OK]~%" hub-dir)
+    (format #t "HF hub: ~a [OK]~%" hub-dir)
     (unless (list? ld-paths)
       (die "'ld-library-paths' must be a list of strings"))
     (for-each
@@ -1022,16 +1066,15 @@ Options:
      (lambda (m)
        (let* ((model-key (car m))
               (model-spec (ensure-alist (format #f "model ~s" model-key) (cdr m))))
-         (call-with-values
-          (lambda () (probe-model-files hub-dir model-key model-spec no-mmproj? no-draft?))
-          (lambda (ok? rev-or-err _snapshot-dir _model-path _mmproj-path _draft-path)
-            (if ok?
-                (format #t "model ~a: rev=~a [OK]~%" model-key rev-or-err)
-                (begin
-                  (set! failures (+ failures 1))
-                  (format (current-error-port)
-                          "~a: check failed: model ~a: ~a~%"
-                          %prog-name model-key rev-or-err)))))))
+         (let-values (((ok? rev-or-err _snapshot-dir _model-path _mmproj-path _draft-path)
+                       (probe-model-files hub-dir model-key model-spec no-mmproj? no-draft?)))
+           (if ok?
+               (format #t "model ~a: rev=~a [OK]~%" model-key rev-or-err)
+               (begin
+                 (set! failures (+ failures 1))
+                 (format (current-error-port)
+                         "~a: check failed: model ~a: ~a~%"
+                         %prog-name model-key rev-or-err))))))
      models)
     (when (> failures 0)
       (die "Check failed with ~a error(s)" failures))
@@ -1041,53 +1084,51 @@ Options:
   (let ((major (or (string->number (major-version)) 0)))
     (when (< major 3)
       (die "GNU Guile 3.0 or newer is required (found version ~a)" (version))))
-  (call-with-values
-   (lambda () (parse-cli (cdr args)))
-   (lambda (cli-config no-mmproj? no-draft? no-update? dry-run? preset-out host port help? pos extra-args)
-     (cond
-       (help?
-        (print-usage (current-output-port))
-        (exit 0))
-       ((null? pos)
-        (print-usage (current-error-port))
-        (exit 2))
-       ((string=? (car pos) "help")
-        (print-usage (current-output-port))
-        (exit 0))
-       (else
-        (let* ((config-path (resolve-config-path cli-config))
-               (cfg (load-config config-path))
-               (hf-home (resolve-hf-home))
-               (cli-overrides (make-cli-overrides host port))
-               (cmd (car pos))
-               (rest (cdr pos)))
-          (cond
-            ((string=? cmd "run")
-             (when (not (= (length rest) 1))
-               (cli-error "'run' requires exactly one <model> argument"))
-             (cmd-run cfg hf-home (car rest) no-mmproj? no-draft? no-update? dry-run? cli-overrides extra-args))
-            ((string=? cmd "router")
-             (unless (null? rest)
-               (cli-error "'router' takes no positional arguments"))
-             (cmd-router cfg hf-home no-mmproj? no-draft? no-update? dry-run? preset-out cli-overrides extra-args))
-            ((string=? cmd "update")
-             (when (> (length rest) 1)
-               (cli-error "'update' takes at most one <model> argument"))
-             (cmd-update cfg (if (null? rest) #f (car rest)) no-mmproj? no-draft? dry-run?))
-            ((string=? cmd "render-preset")
-             (unless (null? rest)
-               (cli-error "'render-preset' takes no positional arguments"))
-             (cmd-render-preset cfg (require-hf-hub-dir hf-home) no-mmproj? no-draft? dry-run? preset-out))
-            ((string=? cmd "list")
-             (unless (null? rest)
-               (cli-error "'list' takes no positional arguments"))
-             (cmd-list cfg (require-hf-hub-dir hf-home) no-mmproj? no-draft?))
-            ((string=? cmd "check")
-             (unless (null? rest)
-               (cli-error "'check' takes no positional arguments"))
-             (cmd-check cfg config-path (require-hf-hub-dir hf-home) no-mmproj? no-draft?))
-            ((and (null? rest)
-                  (assoc cmd (assoc-ref cfg 'models '())))
-             (cmd-run cfg hf-home cmd no-mmproj? no-draft? no-update? dry-run? cli-overrides extra-args))
-            (else
-             (cli-error "Unknown subcommand or model: ~a" cmd)))))))))
+  (let-values (((cli-config no-mmproj? no-draft? no-update? dry-run? preset-out host port help? pos extra-args)
+                (parse-cli (cdr args))))
+    (cond
+      (help?
+       (print-usage (current-output-port))
+       (exit 0))
+      ((null? pos)
+       (print-usage (current-error-port))
+       (exit 2))
+      ((string=? (car pos) "help")
+       (print-usage (current-output-port))
+       (exit 0))
+      (else
+       (let* ((config-path (resolve-config-path cli-config))
+              (cfg (load-config config-path))
+              (cli-overrides (make-cli-overrides host port))
+              (cmd (car pos))
+              (rest (cdr pos)))
+         (cond
+           ((string=? cmd "run")
+            (when (not (= (length rest) 1))
+              (cli-error "'run' requires exactly one <model> argument"))
+            (cmd-run cfg (resolve-hf-hub-path) (car rest) no-mmproj? no-draft? no-update? dry-run? cli-overrides extra-args))
+           ((string=? cmd "router")
+            (unless (null? rest)
+              (cli-error "'router' takes no positional arguments"))
+            (cmd-router cfg (resolve-hf-hub-path) no-mmproj? no-draft? no-update? dry-run? preset-out cli-overrides extra-args))
+           ((string=? cmd "update")
+            (when (> (length rest) 1)
+              (cli-error "'update' takes at most one <model> argument"))
+            (cmd-update cfg (if (null? rest) #f (car rest)) no-mmproj? no-draft? dry-run?))
+           ((string=? cmd "render-preset")
+            (unless (null? rest)
+              (cli-error "'render-preset' takes no positional arguments"))
+            (cmd-render-preset cfg (require-hf-hub-dir (resolve-hf-hub-path)) no-mmproj? no-draft? dry-run? preset-out))
+           ((string=? cmd "list")
+            (unless (null? rest)
+              (cli-error "'list' takes no positional arguments"))
+            (cmd-list cfg (require-hf-hub-dir (resolve-hf-hub-path)) no-mmproj? no-draft?))
+           ((string=? cmd "check")
+            (unless (null? rest)
+              (cli-error "'check' takes no positional arguments"))
+            (cmd-check cfg config-path (require-hf-hub-dir (resolve-hf-hub-path)) no-mmproj? no-draft?))
+           ((and (null? rest)
+                 (assoc cmd (assoc-ref cfg 'models '())))
+            (cmd-run cfg (resolve-hf-hub-path) cmd no-mmproj? no-draft? no-update? dry-run? cli-overrides extra-args))
+           (else
+            (cli-error "Unknown subcommand or model: ~a" cmd))))))))

@@ -54,7 +54,8 @@ export HF_HOME=/path/to/huggingface-cache
 
 | Variable | Purpose | Behavior if unset/empty |
 | --- | --- | --- |
-| `HF_HOME` | Hugging Face cache root (contains `$HF_HOME/hub`) | Immediate exit `1` |
+| `HF_HUB_CACHE` | Direct Hugging Face hub directory override (optional; takes precedence over `HF_HOME`) | Falls back to `$HF_HOME/hub` |
+| `HF_HOME` | Hugging Face cache root (contains `$HF_HOME/hub`); required unless `HF_HUB_CACHE` is set | Immediate exit `1` |
 | `$VAR` / `${VAR}` inside `config.scm` `ld-library-paths` | e.g. `"$HOME/.local/lib"` (`$$` escapes a literal `$`) | Immediate exit `1` |
 
 ### Config Lookup Order (`config.scm`)
@@ -87,10 +88,10 @@ When `router` generates `models.ini`, the output path is chosen in this order:
 | `binary` | string | `"llama-server"` | `llama-server` binary name or path |
 | `hf-binary` | string | `"hf"` | Hugging Face CLI binary name or path |
 | `auto-update` | boolean | `#t` | Whether `run`/`router` attempts `hf` updates (`#f` disables) |
-| `ld-library-paths` | string list | `'()` | Directories prepended to `LD_LIBRARY_PATH` (supports `$VAR` expansion) |
-| `server` | alist | `'()` | Server flags shared by `run` and `router` (`host`, `port`, `timeout`, `metrics`, `no-webui`, etc.) |
-| `router` | alist | `'()` | Extra flags passed only in `router` mode (`models-max`, `sleep-idle-seconds`, etc.) |
-| `defaults` | alist | `'()` | Common model flags; in `render-preset`/`router`, entries shared by all models are promoted to `[*]` |
+| `ld-library-paths` | string list | `()` | Directories prepended to `LD_LIBRARY_PATH` (supports `$VAR` expansion) |
+| `server` | alist | `()` | Server flags shared by `run` and `router` (`host`, `port`, `timeout`, `metrics`, `no-webui`, etc.) |
+| `router` | alist | `()` | Extra flags passed only in `router` mode (`models-max`, `sleep-idle-seconds`, etc.) |
+| `defaults` | alist | `()` | Common model flags; in `render-preset`/`router`, entries shared by all models are promoted to `[*]` |
 | `models` | alist (required) | none | Association list mapping model key strings to per-model alists |
 
 ### Per-Model Keys (inside each `models` entry)
@@ -99,24 +100,24 @@ When `router` generates `models.ini`, the output path is chosen in this order:
 | --- | --- | --- | --- |
 | Entry key (car) | string | yes | Model identifier used on the CLI (e.g. `"gemma-4-26b-a4b"`) |
 | `hf-repo` | string | yes | Hugging Face repository ID (`"<org>/<repo>"`) |
-| `hf-ref` | string | no | Branch or tag ref name (default: `"main"`) |
+| `hf-ref` | string | no | Branch/tag ref name or 40-char commit SHA (default: `"main"`) |
 | `model-file` | string | yes | GGUF filename or snapshot-relative subpath (use `00001-of-0000N` for split GGUFs) |
 | `mmproj-file` | string / `#f` | no | Multimodal projector GGUF filename or subpath (omit or `#f` for text-only) |
 | `model-draft-file` | string / `#f` | no | Draft/MTP GGUF filename or subpath passed via `--model-draft` / `model-draft` (omit or `#f` to disable) |
-| `alias` | string | no | Value for `llama-server --alias` and `models.ini` section name (defaults to model key) |
+| `alias` | string | no | Unique value for `llama-server --alias` and `models.ini` section name (defaults to model key) |
 | `hf-include` | string list | no | Explicit `--include` globs for `hf download`, overriding auto-derived patterns |
 | `options` | alist | no | Model-specific `llama-server` flags (overrides `defaults`) |
 
 ### Value Mapping Rules (CLI Flags & `models.ini`)
 
-Each `(key . value)` pair in `server`, `router`, `defaults`, and `options` maps as follows:
+`config.scm` is read as raw Scheme data via `read` (not evaluated), so write `none`, `null`, and `()` **without** a leading `'` quote. Each `(key . value)` pair in `server`, `router`, `defaults`, and `options` maps as follows:
 
 | Scheme Value | CLI Arguments (`run` / `router`) | `models.ini` (`router` / `render-preset`) |
 | --- | --- | --- |
 | `#t` | `--<key>` | `<key> = true` |
-| `#f`, `'none`, `'null` | Omitted (unsets an inherited `defaults` key) | Omitted from section (prevents `[*]` promotion for that key) |
+| `#f`, `none`, `null` | Omitted (unsets an inherited `defaults` key) | Omitted from section (prevents `[*]` promotion for that key) |
 | string or number | `--<key> <value>` | `<key> = <value>` |
-| list `(a b ...)` | `--<key> a --<key> b ...` | Repeated `<key> = a`, `<key> = b` lines in order |
+| list `(a b ...)` | `--<key> a --<key> b ...` | Single-element `(a)` emits `<key> = a`; `override-tensor` joins elements as `<key> = a,b`; other multi-element lists fail with an error (since `llama.cpp` INI overwrites duplicate keys) |
 
 ### Example `config.scm`
 
@@ -298,7 +299,7 @@ Unless `hf-include` is explicitly set on a model, download globs are derived fro
 
 ### 3) Snapshot File Lookup & Ambiguity Protection
 
-1. Reads `<rev>` from `$HF_HOME/hub/models--<org>--<repo>/refs/<hf-ref>`.
+1. Reads `<rev>` from `<hub-dir>/models--<org>--<repo>/refs/<hf-ref>` (where `<hub-dir>` is `$HF_HUB_CACHE` or `$HF_HOME/hub`), or uses `snapshots/<hf-ref>` directly when `hf-ref` is a 40-character commit SHA.
 2. Uses `snapshots/<rev>/<model-file>` directly if it resolves to a regular file (including symlinks into `blobs/`).
 3. If `model-file` has no `/` and is not at the snapshot root, recursively walks real subdirectories under `snapshots/<rev>`.
 4. If multiple matches exist across subdirectories, exits `1` and lists all candidates; set a snapshot-relative subpath (e.g. `"UD-Q8_K_XL/..."`) in `config.scm` to disambiguate.
