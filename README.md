@@ -102,6 +102,7 @@ When `router` generates `models.ini`, the output path is chosen in this order:
 | `hf-ref` | string | no | Branch or tag ref name (default: `"main"`) |
 | `model-file` | string | yes | GGUF filename or snapshot-relative subpath (use `00001-of-0000N` for split GGUFs) |
 | `mmproj-file` | string / `#f` | no | Multimodal projector GGUF filename or subpath (omit or `#f` for text-only) |
+| `model-draft-file` | string / `#f` | no | Draft/MTP GGUF filename or subpath passed via `--model-draft` / `model-draft` (omit or `#f` to disable) |
 | `alias` | string | no | Value for `llama-server --alias` and `models.ini` section name (defaults to model key) |
 | `hf-include` | string list | no | Explicit `--include` globs for `hf download`, overriding auto-derived patterns |
 | `options` | alist | no | Model-specific `llama-server` flags (overrides `defaults`) |
@@ -152,14 +153,18 @@ Each `(key . value)` pair in `server`, `router`, `defaults`, and `options` maps 
   (jinja . #t))
 
  (models
-  ;; 1) Single-file GGUF + mmproj
+  ;; 1) Single-file GGUF + mmproj + MTP draft
   ("gemma-4-26b-a4b"
    (hf-repo . "unsloth/gemma-4-26B-A4B-it-GGUF")
    (hf-ref . "main")
    (model-file . "gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf")
    (mmproj-file . "mmproj-F16.gguf")
+   (model-draft-file . "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf")
    (alias . "gemma-4-26b-a4b")
    (options
+    ;; Multi-Token Prediction (MTP) speculative decoding
+    (spec-type . "draft-mtp")
+    (spec-draft-n-max . 2)
     (ubatch-size . 512)
     (cache-type-k . "f16")
     (cache-type-v . "f16")
@@ -167,13 +172,17 @@ Each `(key . value)` pair in `server`, `router`, `defaults`, and `options` maps 
     (temp . 1.0) (top-p . 0.95) (top-k . 64)
     (min-p . 0.0) (repeat-penalty . 1.0)))
 
-  ;; 2) Unsetting an inherited default (cache-ram) with #f
+  ;; 2) Unsetting an inherited default (cache-ram) with #f + MTP draft
   ("gemma-4-31b"
    (hf-repo . "unsloth/gemma-4-31B-it-GGUF")
    (model-file . "gemma-4-31B-it-UD-Q8_K_XL.gguf")
    (mmproj-file . "mmproj-F16.gguf")
+   (model-draft-file . "MTP/mtp-gemma-4-31B-it-Q8_0.gguf")
    (alias . "gemma-4-31b")
    (options
+    ;; Multi-Token Prediction (MTP) speculative decoding
+    (spec-type . "draft-mtp")
+    (spec-draft-n-max . 2)
     (ubatch-size . 512)
     (cache-type-k . "f16")
     (cache-type-v . "q8_0")
@@ -182,16 +191,20 @@ Each `(key . value)` pair in `server`, `router`, `defaults`, and `options` maps 
     (temp . 1.0) (top-p . 0.95) (top-k . 64)
     (min-p . 0.0) (repeat-penalty . 1.0)))
 
-  ;; 3) Split GGUF + repeatable list option (override-tensor)
+  ;; 3) Split GGUF + MTP draft + repeatable list option (override-tensor)
   ("qwen4-35b-a3b"
    (hf-repo . "unsloth/Qwen4-35B-A3B-GGUF")
    (model-file . "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf")
    (mmproj-file . "mmproj-F16.gguf")
+   (model-draft-file . "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf")
    (alias . "qwen4-35b-a3b")
    (options
     (image-min-tokens . 1024)
     ;; Layer 2 Engram/PLE (~20.5B) CPU offload
     (override-tensor . ("per_layer_token_embd\\.weight=CPU"))
+    ;; Multi-Token Prediction (MTP) speculative decoding
+    (spec-type . "draft-mtp")
+    (spec-draft-n-max . 2)
     (batch-size . 2048)
     (ubatch-size . 384)
     (flash-attn . "auto")
@@ -214,7 +227,7 @@ Each `(key . value)` pair in `server`, `router`, `defaults`, and `options` maps 
 | `my-little-llama [OPTIONS] update [<model>]` | Explicitly update one model (or all models) via `hf` (strict mode) |
 | `my-little-llama [OPTIONS] render-preset` | Print generated `models.ini` to stdout (or write to `--preset-out`) |
 | `my-little-llama [OPTIONS] list` | List configured models and their local cache status |
-| `my-little-llama [OPTIONS] check` | Validate config, `HF_HOME/hub`, `ld-library-paths`, and all model/mmproj files |
+| `my-little-llama [OPTIONS] check` | Validate config, `HF_HOME/hub`, `ld-library-paths`, and all model/`mmproj`/draft files |
 | `my-little-llama help` | Print usage help |
 
 ### Common Options
@@ -223,6 +236,7 @@ Each `(key . value)` pair in `server`, `router`, `defaults`, and `options` maps 
 | --- | --- |
 | `-c`, `--config PATH` | Override `config.scm` path |
 | `--no-mmproj` | Omit `--mmproj`, `mmproj` preset entries, and `mmproj` from `hf` downloads |
+| `--no-draft` | Omit `--model-draft`, `model-draft` preset entries, and draft/MTP files from `hf` downloads |
 | `--no-update` | Skip the `hf` update step before `run` or `router` (offline mode) |
 | `--dry-run` | Print planned `hf`/server commands and generated preset without writing or `exec` |
 | `--preset-out PATH` | Override output path for generated `models.ini` |
@@ -269,18 +283,18 @@ When `auto-update` is `#t` and `--no-update` is not passed:
 2. Runs `hf download <hf-repo> --revision <hf-ref> --include ...`.
    - **Exit `0`**: Uses the refreshed snapshot (also works on a fresh `$HF_HOME` without `hub/` yet).
    - **Non-zero / signal**: Logs a warning to `stderr` and falls back to the existing local cache.
-3. If the required model or `mmproj` file is also missing from the local cache, `my-little-llama` exits with `1`.
+3. If the required model, `mmproj`, or draft file is also missing from the local cache, `my-little-llama` exits with `1`.
 
 > [!NOTE]
 > The `update [<model>]` subcommand is strict and does not fall back: missing `hf` exits `127`, and a failed download exits `1`.
 
-### 2) Multi-Shard & `mmproj` `--include` Derivation
+### 2) Multi-Shard, `mmproj` & Draft `--include` Derivation
 
-Unless `hf-include` is explicitly set on a model, download globs are derived from `model-file` and `mmproj-file`:
+Unless `hf-include` is explicitly set on a model, download globs are derived from `model-file`, `mmproj-file`, and `model-draft-file`:
 
 - Filenames ending in `-<digits>-of-<total>.gguf` (such as `Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf`) become `...-*-of-<total>.gguf` so all shards are fetched together.
 - Filenames without `/` emit both `<glob>` and `*/<glob>` to match files at the snapshot root or in subdirectories.
-- Passing `--no-mmproj` excludes `mmproj` patterns from `hf download`.
+- Passing `--no-mmproj` or `--no-draft` excludes `mmproj` or draft patterns from `hf download`, respectively.
 
 ### 3) Snapshot File Lookup & Ambiguity Protection
 

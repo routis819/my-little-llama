@@ -103,6 +103,7 @@ export HF_HOME=/path/to/huggingface-cache
 | `hf-ref` | 문자열 | 아니오 | 사용할 브랜치/태그 ref 이름 (기본값: `"main"`) |
 | `model-file` | 문자열 | 예 | 스냅샷 내에서 찾을 GGUF 파일명 또는 스냅샷 기준 상대 경로(분할 모델은 `00001-of-0000N` 파일 지정) |
 | `mmproj-file` | 문자열 / `#f` | 아니오 | 멀티모달 프로젝터 GGUF 파일명 또는 상대 경로 (생략 또는 `#f`면 미사용) |
+| `model-draft-file` | 문자열 / `#f` | 아니오 | `--model-draft` / `model-draft`로 전달할 draft/MTP GGUF 파일명 또는 상대 경로 (생략 또는 `#f`면 미사용) |
 | `alias` | 문자열 | 아니오 | `llama-server --alias` 및 `models.ini` 섹션 이름 (미지정 시 모델 키 사용) |
 | `hf-include` | 문자열 리스트 | 아니오 | `hf download` 시 자동 추론되는 `--include` 글로브 목록 대신 직접 지정할 패턴 목록 |
 | `options` | alist | 아니오 | 해당 모델에만 적용할 `llama-server` 옵션 (`defaults`를 덮어씀) |
@@ -153,14 +154,18 @@ export HF_HOME=/path/to/huggingface-cache
   (jinja . #t))
 
  (models
-  ;; 1) 단일 파일 + mmproj
+  ;; 1) 단일 파일 + mmproj + MTP draft
   ("gemma-4-26b-a4b"
    (hf-repo . "unsloth/gemma-4-26B-A4B-it-GGUF")
    (hf-ref . "main")
    (model-file . "gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf")
    (mmproj-file . "mmproj-F16.gguf")
+   (model-draft-file . "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf")
    (alias . "gemma-4-26b-a4b")
    (options
+    ;; Multi-Token Prediction (MTP) speculative decoding
+    (spec-type . "draft-mtp")
+    (spec-draft-n-max . 2)
     (ubatch-size . 512)
     (cache-type-k . "f16")
     (cache-type-v . "f16")
@@ -168,13 +173,17 @@ export HF_HOME=/path/to/huggingface-cache
     (temp . 1.0) (top-p . 0.95) (top-k . 64)
     (min-p . 0.0) (repeat-penalty . 1.0)))
 
-  ;; 2) defaults의 특정 옵션(cache-ram)을 #f로 해제하는 예
+  ;; 2) defaults의 특정 옵션(cache-ram)을 #f로 해제 + MTP draft
   ("gemma-4-31b"
    (hf-repo . "unsloth/gemma-4-31B-it-GGUF")
    (model-file . "gemma-4-31B-it-UD-Q8_K_XL.gguf")
    (mmproj-file . "mmproj-F16.gguf")
+   (model-draft-file . "MTP/mtp-gemma-4-31B-it-Q8_0.gguf")
    (alias . "gemma-4-31b")
    (options
+    ;; Multi-Token Prediction (MTP) speculative decoding
+    (spec-type . "draft-mtp")
+    (spec-draft-n-max . 2)
     (ubatch-size . 512)
     (cache-type-k . "f16")
     (cache-type-v . "q8_0")
@@ -183,16 +192,20 @@ export HF_HOME=/path/to/huggingface-cache
     (temp . 1.0) (top-p . 0.95) (top-k . 64)
     (min-p . 0.0) (repeat-penalty . 1.0)))
 
-  ;; 3) 분할 GGUF + 리스트 옵션(override-tensor)
+  ;; 3) 분할 GGUF + MTP draft + 리스트 옵션(override-tensor)
   ("qwen4-35b-a3b"
    (hf-repo . "unsloth/Qwen4-35B-A3B-GGUF")
    (model-file . "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf")
    (mmproj-file . "mmproj-F16.gguf")
+   (model-draft-file . "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf")
    (alias . "qwen4-35b-a3b")
    (options
     (image-min-tokens . 1024)
     ;; Layer 2 Engram/PLE (~20.5B) CPU offload
     (override-tensor . ("per_layer_token_embd\\.weight=CPU"))
+    ;; Multi-Token Prediction (MTP) speculative decoding
+    (spec-type . "draft-mtp")
+    (spec-draft-n-max . 2)
     (batch-size . 2048)
     (ubatch-size . 384)
     (flash-attn . "auto")
@@ -215,7 +228,7 @@ export HF_HOME=/path/to/huggingface-cache
 | `my-little-llama [OPTIONS] update [<model>]` | `hf` CLI로 특정 모델(생략 시 전체 모델)을 명시적으로 업데이트 (엄격 모드) |
 | `my-little-llama [OPTIONS] render-preset` | 생성될 `models.ini` 내용을 표준 출력(또는 `--preset-out` 파일)으로 렌더링 |
 | `my-little-llama [OPTIONS] list` | 설정된 모델 목록과 현재 로컬 캐시 상태 출력 |
-| `my-little-llama [OPTIONS] check` | 설정 파일, `HF_HOME/hub`, `ld-library-paths`, 모든 모델/mmproj 파일 검증 |
+| `my-little-llama [OPTIONS] check` | 설정 파일, `HF_HOME/hub`, `ld-library-paths`, 모든 모델/`mmproj`/draft 파일 검증 |
 | `my-little-llama help` | 도움말 출력 |
 
 ### 공통 옵션
@@ -224,6 +237,7 @@ export HF_HOME=/path/to/huggingface-cache
 | --- | --- |
 | `-c`, `--config PATH` | 사용할 `config.scm` 경로 지정 |
 | `--no-mmproj` | `--mmproj` 플래그, `models.ini`의 `mmproj` 항목, `hf` 다운로드 시 `mmproj` 포함을 모두 제외 |
+| `--no-draft` | `--model-draft` 플래그, `models.ini`의 `model-draft` 항목, `hf` 다운로드 시 draft/MTP 포함을 모두 제외 |
 | `--no-update` | `run`/`router` 시작 전 `hf` 업데이트 시도를 건너뜀 (오프라인 실행) |
 | `--dry-run` | 실제 파일 쓰기, `hf` 실행, `llama-server` `exec` 없이 실행 예정 명령과 프리셋을 출력 |
 | `--preset-out PATH` | `router` / `render-preset`에서 생성할 `models.ini` 경로 지정 |
@@ -270,18 +284,18 @@ Router Mode 실행 중에는 `llama-server`의 `/models`, `/models/load`, `/mode
 2. `hf download <hf-repo> --revision <hf-ref> --include ...`를 실행합니다.
    - **성공(exit `0`)**: 갱신된 스냅샷을 기준으로 실행합니다. 최초 실행 시 `$HF_HOME/hub`가 아직 없어도 이 단계에서 생성됩니다.
    - **실패(non-0 또는 시그널)**: `stderr`에 경고를 남기고 로컬 캐시로 폴백합니다.
-3. 로컬 캐시(`$HF_HOME/hub`)에서도 모델이나 `mmproj` 파일을 찾을 수 없으면 그때 exit `1`로 중단합니다.
+3. 로컬 캐시(`$HF_HOME/hub`)에서도 모델, `mmproj`, 또는 draft 파일을 찾을 수 없으면 그때 exit `1`로 중단합니다.
 
 > [!NOTE]
 > `update [<model>]` 서브커맨드는 명시적 동기화 목적이므로 폴백하지 않고 `hf` 미설치(exit `127`)나 다운로드 실패(exit `1`) 시 즉시 non-0 종료합니다.
 
-### 2) 멀티 샤드 및 `mmproj` 자동 `--include`
+### 2) 멀티 샤드, `mmproj` 및 draft 자동 `--include`
 
-`hf-include`를 별도로 지정하지 않으면 `model-file`과 `mmproj-file`로부터 다운로드 패턴을 자동 생성합니다.
+`hf-include`를 별도로 지정하지 않으면 `model-file`, `mmproj-file`, `model-draft-file`로부터 다운로드 패턴을 자동 생성합니다.
 
 - `Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf`처럼 `-<번호>-of-<전체>.gguf` 형식이면 `Qwen4-35B-A3B-UD-Q8_K_XL-*-of-00002.gguf` 패턴으로 변환해 모든 분할 샤드를 함께 내려받습니다.
 - 파일명에 `/`가 없으면 루트와 하위 디렉터리(`*/<패턴>`)를 모두 `--include`에 포함합니다.
-- `--no-mmproj`를 지정하면 `mmproj` 패턴은 다운로드 대상에서 제외됩니다.
+- `--no-mmproj` 또는 `--no-draft`를 지정하면 각각 `mmproj` 또는 draft 패턴이 다운로드 대상에서 제외됩니다.
 
 ### 3) 스냅샷 파일 탐색 및 모호성 방지
 

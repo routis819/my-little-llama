@@ -363,48 +363,59 @@ fi
               (else
                (values #t (car matches)))))))))))
 
-(define (probe-model-files hub-dir model-key model-spec no-mmproj?)
+(define (optional-file-active? val disabled?)
+  (not (or disabled?
+           (not val)
+           (option-unset? val)
+           (and (string? val) (string-null? (string-trim-both val))))))
+
+(define (probe-optional-file snapshot-dir file-val disabled?)
+  (if (not (optional-file-active? file-val disabled?))
+      (values #t #f)
+      (probe-file-in-snapshot snapshot-dir file-val)))
+
+(define (probe-model-files hub-dir model-key model-spec no-mmproj? no-draft?)
   (ensure-alist (format #f "model ~s" model-key) model-spec)
   (let* ((hf-repo (assoc-ref model-spec 'hf-repo #f))
          (hf-ref (assoc-ref model-spec 'hf-ref "main"))
          (model-file (assoc-ref model-spec 'model-file #f))
-         (mmproj-file (assoc-ref model-spec 'mmproj-file #f)))
+         (mmproj-file (assoc-ref model-spec 'mmproj-file #f))
+         (draft-file (assoc-ref model-spec 'model-draft-file #f)))
     (cond
       ((not (and (string? hf-repo) (not (string-null? (string-trim-both hf-repo)))))
-       (values #f (format #f "Model ~a is missing 'hf-repo'" model-key) #f #f #f))
+       (values #f (format #f "Model ~a is missing 'hf-repo'" model-key) #f #f #f #f))
       ((not (and (string? model-file) (not (string-null? (string-trim-both model-file)))))
-       (values #f (format #f "Model ~a is missing 'model-file'" model-key) #f #f #f))
+       (values #f (format #f "Model ~a is missing 'model-file'" model-key) #f #f #f #f))
       (else
        (call-with-values
         (lambda () (probe-snapshot-dir hub-dir hf-repo hf-ref))
         (lambda (snap-ok? rev-or-err snapshot-dir)
           (if (not snap-ok?)
-              (values #f rev-or-err #f #f #f)
+              (values #f rev-or-err #f #f #f #f)
               (call-with-values
                (lambda () (probe-file-in-snapshot snapshot-dir model-file))
                (lambda (m-ok? model-or-err)
                  (if (not m-ok?)
-                     (values #f model-or-err #f #f #f)
-                     (if (or no-mmproj?
-                             (not mmproj-file)
-                             (eq? mmproj-file 'none)
-                             (eq? mmproj-file 'null)
-                             (and (string? mmproj-file) (string-null? mmproj-file)))
-                         (values #t rev-or-err snapshot-dir model-or-err #f)
-                         (call-with-values
-                          (lambda () (probe-file-in-snapshot snapshot-dir mmproj-file))
-                          (lambda (mm-ok? mm-or-err)
-                            (if (not mm-ok?)
-                                (values #f mm-or-err #f #f #f)
-                                (values #t rev-or-err snapshot-dir model-or-err mm-or-err)))))))))))))))
+                     (values #f model-or-err #f #f #f #f)
+                     (call-with-values
+                      (lambda () (probe-optional-file snapshot-dir mmproj-file no-mmproj?))
+                      (lambda (mm-ok? mm-or-err)
+                        (if (not mm-ok?)
+                            (values #f mm-or-err #f #f #f #f)
+                            (call-with-values
+                             (lambda () (probe-optional-file snapshot-dir draft-file no-draft?))
+                             (lambda (dr-ok? dr-or-err)
+                               (if (not dr-ok?)
+                                   (values #f dr-or-err #f #f #f #f)
+                                   (values #t rev-or-err snapshot-dir model-or-err mm-or-err dr-or-err)))))))))))))))))
 
-(define (resolve-model-files hub-dir model-key model-spec no-mmproj?)
+(define (resolve-model-files hub-dir model-key model-spec no-mmproj? no-draft?)
   (call-with-values
-   (lambda () (probe-model-files hub-dir model-key model-spec no-mmproj?))
-   (lambda (ok? rev-or-err snapshot-dir model-path mmproj-path)
+   (lambda () (probe-model-files hub-dir model-key model-spec no-mmproj? no-draft?))
+   (lambda (ok? rev-or-err snapshot-dir model-path mmproj-path draft-path)
      (unless ok?
        (die "~a" rev-or-err))
-     (values rev-or-err snapshot-dir model-path mmproj-path))))
+     (values rev-or-err snapshot-dir model-path mmproj-path draft-path))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Hugging Face Hub CLI sync (best-effort on run/router, strict on update)
@@ -444,7 +455,7 @@ fi
         (list glob)
         (list glob (string-append "*/" glob)))))
 
-(define (model-hf-include-patterns model-spec no-mmproj?)
+(define (model-hf-include-patterns model-spec no-mmproj? no-draft?)
   (let ((custom (assoc-ref model-spec 'hf-include #f)))
     (if (and custom (not (option-unset? custom)))
         (begin
@@ -454,17 +465,19 @@ fi
                custom))
         (let* ((model-file (assoc-ref model-spec 'model-file #f))
                (mmproj-file (assoc-ref model-spec 'mmproj-file #f))
+               (draft-file (assoc-ref model-spec 'model-draft-file #f))
                (model-pats (file->include-patterns model-file))
                (mmproj-pats
-                (if (or no-mmproj?
-                        (not mmproj-file)
-                        (option-unset? mmproj-file)
-                        (and (string? mmproj-file) (string-null? (string-trim-both mmproj-file))))
-                    '()
-                    (file->include-patterns mmproj-file))))
-          (delete-duplicates (append model-pats mmproj-pats) string=?)))))
+                (if (optional-file-active? mmproj-file no-mmproj?)
+                    (file->include-patterns mmproj-file)
+                    '()))
+               (draft-pats
+                (if (optional-file-active? draft-file no-draft?)
+                    (file->include-patterns draft-file)
+                    '())))
+          (delete-duplicates (append model-pats mmproj-pats draft-pats) string=?)))))
 
-(define (sync-model-from-hf hf-binary model-key model-spec no-mmproj? on-fail dry-run?)
+(define (sync-model-from-hf hf-binary model-key model-spec no-mmproj? no-draft? on-fail dry-run?)
   "Update MODEL-KEY via HF_BINARY. ON-FAIL is 'die, 'warn, or 'report (returns #t on success, #f on failure)."
   (ensure-alist (format #f "model ~s" model-key) model-spec)
   (let ((fail
@@ -482,7 +495,9 @@ fi
               #f)))))
     (let* ((hf-repo (assoc-ref model-spec 'hf-repo #f))
            (hf-ref (assoc-ref model-spec 'hf-ref "main"))
-           (model-file (assoc-ref model-spec 'model-file #f)))
+           (model-file (assoc-ref model-spec 'model-file #f))
+           (mmproj-file (assoc-ref model-spec 'mmproj-file #f))
+           (draft-file (assoc-ref model-spec 'model-draft-file #f)))
       (cond
         ((not (valid-hf-repo? hf-repo))
          (fail "Model ~a has missing or invalid 'hf-repo'" model-key))
@@ -493,8 +508,14 @@ fi
          (fail "Model ~a has invalid 'hf-ref': ~s" model-key hf-ref))
         ((not (and (string? model-file) (not (string-null? (string-trim-both model-file)))))
          (fail "Model ~a is missing 'model-file'" model-key))
+        ((and (optional-file-active? mmproj-file no-mmproj?)
+              (not (string? mmproj-file)))
+         (fail "Model ~a has invalid 'mmproj-file': ~s" model-key mmproj-file))
+        ((and (optional-file-active? draft-file no-draft?)
+              (not (string? draft-file)))
+         (fail "Model ~a has invalid 'model-draft-file': ~s" model-key draft-file))
         (else
-         (let* ((patterns (model-hf-include-patterns model-spec no-mmproj?))
+         (let* ((patterns (model-hf-include-patterns model-spec no-mmproj? no-draft?))
                 (hf-args (append
                           (list "download" hf-repo "--revision" hf-ref)
                           (append-map (lambda (p) (list "--include" p)) patterns)))
@@ -613,7 +634,7 @@ fi
                            entries)))
     (string-join (cons (format #f "[~a]" name) lines) "\n")))
 
-(define (render-models-preset cfg hub-dir no-mmproj?)
+(define (render-models-preset cfg hub-dir no-mmproj? no-draft?)
   (let* ((defaults (ensure-alist "defaults" (assoc-ref cfg 'defaults '())))
          (models (ensure-alist "models" (assoc-ref cfg 'models '())))
          ;; Only promote default keys to [*] when no model unsets them with #f/'none/'null.
@@ -644,8 +665,8 @@ fi
                                 alias-val
                                 model-key)))
          (call-with-values
-          (lambda () (resolve-model-files hub-dir model-key model-spec no-mmproj?))
-          (lambda (_rev _snapshot-dir model-path mmproj-path)
+          (lambda () (resolve-model-files hub-dir model-key model-spec no-mmproj? no-draft?))
+          (lambda (_rev _snapshot-dir model-path mmproj-path draft-path)
             (let* ((merged (merge-alists defaults mopts))
                    (filtered
                     (filter
@@ -660,6 +681,7 @@ fi
                     (append
                      (list (cons 'model model-path))
                      (if mmproj-path (list (cons 'mmproj mmproj-path)) '())
+                     (if draft-path (list (cons 'model-draft draft-path)) '())
                      filtered)))
               (set! sections (cons (render-ini-section section-name entries) sections)))))))
      models)
@@ -765,6 +787,7 @@ Options:
                           $XDG_CONFIG_HOME/my-little-llama/config.scm, or
                           $HOME/.config/my-little-llama/config.scm)
   --no-mmproj             Omit --mmproj / mmproj preset entries
+  --no-draft              Omit --model-draft / model-draft preset entries
   --no-update             Skip Hugging Face model update before running
   --dry-run               Print generated config/command without writing or exec
   --preset-out PATH       Output path for generated models.ini
@@ -780,6 +803,7 @@ Options:
 (define (parse-cli args)
   (let ((config-path #f)
         (no-mmproj? #f)
+        (no-draft? #f)
         (no-update? #f)
         (dry-run? #f)
         (preset-out #f)
@@ -798,7 +822,7 @@ Options:
               (substring arg (+ idx 1)))))
     (let loop ((xs args))
       (if (null? xs)
-          (values config-path no-mmproj? no-update? dry-run? preset-out host port help?
+          (values config-path no-mmproj? no-draft? no-update? dry-run? preset-out host port help?
                   (reverse pos) extra)
           (let ((arg (car xs))
                 (rest (cdr xs)))
@@ -817,6 +841,9 @@ Options:
                (loop rest))
               ((string=? arg "--no-mmproj")
                (set! no-mmproj? #t)
+               (loop rest))
+              ((string=? arg "--no-draft")
+               (set! no-draft? #t)
                (loop rest))
               ((string=? arg "--no-update")
                (set! no-update? #t)
@@ -857,7 +884,7 @@ Options:
   (and (not no-update?)
        (not (option-unset? (assoc-ref cfg 'auto-update #t)))))
 
-(define (cmd-run cfg hf-home model-key no-mmproj? no-update? dry-run? cli-overrides extra-args)
+(define (cmd-run cfg hf-home model-key no-mmproj? no-draft? no-update? dry-run? cli-overrides extra-args)
   (let* ((models (assoc-ref cfg 'models '()))
          (model-spec (assoc-ref models model-key #f)))
     (unless model-spec
@@ -874,14 +901,15 @@ Options:
                     (merge-alists (merge-alists server-opts defaults) model-opts)
                     cli-overrides)))
       (when (auto-update-enabled? cfg no-update?)
-        (sync-model-from-hf hf-binary model-key model-spec no-mmproj? 'warn dry-run?))
+        (sync-model-from-hf hf-binary model-key model-spec no-mmproj? no-draft? 'warn dry-run?))
       (let ((hub-dir (require-hf-hub-dir hf-home)))
         (call-with-values
-         (lambda () (resolve-model-files hub-dir model-key model-spec no-mmproj?))
-         (lambda (_rev _snapshot-dir model-path mmproj-path)
+         (lambda () (resolve-model-files hub-dir model-key model-spec no-mmproj? no-draft?))
+         (lambda (_rev _snapshot-dir model-path mmproj-path draft-path)
            (let ((argv (append
                         (list "-m" model-path)
                         (if mmproj-path (list "--mmproj" mmproj-path) '())
+                        (if draft-path (list "--model-draft" draft-path) '())
                         (if (and (string? alias-val) (not (string-null? alias-val)))
                             (list "--alias" alias-val)
                             '())
@@ -889,7 +917,7 @@ Options:
                         extra-args)))
              (exec-llama-server binary ld-lib-path argv dry-run?))))))))
 
-(define (cmd-router cfg hf-home no-mmproj? no-update? dry-run? preset-out cli-overrides extra-args)
+(define (cmd-router cfg hf-home no-mmproj? no-draft? no-update? dry-run? preset-out cli-overrides extra-args)
   (let* ((binary (ensure-nonempty-string "binary" (assoc-ref cfg 'binary "llama-server")))
          (hf-binary (ensure-nonempty-string "hf-binary" (assoc-ref cfg 'hf-binary "hf")))
          (ld-lib-path (compute-ld-library-path cfg))
@@ -901,10 +929,10 @@ Options:
     (when (auto-update-enabled? cfg no-update?)
       (for-each
        (lambda (m)
-         (sync-model-from-hf hf-binary (car m) (cdr m) no-mmproj? 'warn dry-run?))
+         (sync-model-from-hf hf-binary (car m) (cdr m) no-mmproj? no-draft? 'warn dry-run?))
        models))
     (let* ((hub-dir (require-hf-hub-dir hf-home))
-           (ini-text (render-models-preset cfg hub-dir no-mmproj?))
+           (ini-text (render-models-preset cfg hub-dir no-mmproj? no-draft?))
            (argv (append (list "--models-preset" preset-path)
                          (alist->cli-args merged)
                          extra-args)))
@@ -921,7 +949,7 @@ Options:
               (lambda (port) (put-string port ini-text)))
             (exec-llama-server binary ld-lib-path argv #f))))))
 
-(define (cmd-update cfg target-model no-mmproj? dry-run?)
+(define (cmd-update cfg target-model no-mmproj? no-draft? dry-run?)
   (let* ((hf-binary (ensure-nonempty-string "hf-binary" (assoc-ref cfg 'hf-binary "hf")))
          (models (assoc-ref cfg 'models '())))
     (if target-model
@@ -929,7 +957,7 @@ Options:
           (unless model-spec
             (die "Unknown model ~s (available: ~{~a~^, ~})"
                  target-model (map car models)))
-          (sync-model-from-hf hf-binary target-model model-spec no-mmproj? 'die dry-run?))
+          (sync-model-from-hf hf-binary target-model model-spec no-mmproj? no-draft? 'die dry-run?))
         (begin
           (unless (find-executable hf-binary)
             (format (current-error-port)
@@ -939,14 +967,14 @@ Options:
           (let ((failures 0))
             (for-each
              (lambda (m)
-               (unless (sync-model-from-hf hf-binary (car m) (cdr m) no-mmproj? 'report dry-run?)
+               (unless (sync-model-from-hf hf-binary (car m) (cdr m) no-mmproj? no-draft? 'report dry-run?)
                  (set! failures (+ failures 1))))
              models)
             (when (> failures 0)
               (die "Update failed for ~a model(s)" failures)))))))
 
-(define (cmd-render-preset cfg hub-dir no-mmproj? dry-run? preset-out)
-  (let ((ini-text (render-models-preset cfg hub-dir no-mmproj?)))
+(define (cmd-render-preset cfg hub-dir no-mmproj? no-draft? dry-run? preset-out)
+  (let ((ini-text (render-models-preset cfg hub-dir no-mmproj? no-draft?)))
     (if (and preset-out (not dry-run?))
         (begin
           (ensure-directory (dirname preset-out))
@@ -954,7 +982,7 @@ Options:
             (lambda (port) (put-string port ini-text))))
         (display ini-text))))
 
-(define (cmd-list cfg hub-dir no-mmproj?)
+(define (cmd-list cfg hub-dir no-mmproj? no-draft?)
   (let ((models (assoc-ref cfg 'models '())))
     (for-each
      (lambda (m)
@@ -963,15 +991,15 @@ Options:
               (alias-val (or (assoc-ref model-spec 'alias #f) model-key))
               (hf-repo (or (assoc-ref model-spec 'hf-repo #f) "<missing>")))
          (call-with-values
-          (lambda () (probe-model-files hub-dir model-key model-spec no-mmproj?))
-          (lambda (ok? rev-or-err _snapshot-dir _model-path _mmproj-path)
+          (lambda () (probe-model-files hub-dir model-key model-spec no-mmproj? no-draft?))
+          (lambda (ok? rev-or-err _snapshot-dir _model-path _mmproj-path _draft-path)
             (format #t "~a\talias=~a\trepo=~a\tstatus=~a (~a)~%"
                     model-key alias-val hf-repo
                     (if ok? "OK" "MISSING")
                     (if ok? (string-append "rev=" rev-or-err) rev-or-err))))))
      models)))
 
-(define (cmd-check cfg config-path hub-dir no-mmproj?)
+(define (cmd-check cfg config-path hub-dir no-mmproj? no-draft?)
   (let ((failures 0)
         (ld-paths (assoc-ref cfg 'ld-library-paths '()))
         (models (assoc-ref cfg 'models '())))
@@ -995,8 +1023,8 @@ Options:
        (let* ((model-key (car m))
               (model-spec (ensure-alist (format #f "model ~s" model-key) (cdr m))))
          (call-with-values
-          (lambda () (probe-model-files hub-dir model-key model-spec no-mmproj?))
-          (lambda (ok? rev-or-err _snapshot-dir _model-path _mmproj-path)
+          (lambda () (probe-model-files hub-dir model-key model-spec no-mmproj? no-draft?))
+          (lambda (ok? rev-or-err _snapshot-dir _model-path _mmproj-path _draft-path)
             (if ok?
                 (format #t "model ~a: rev=~a [OK]~%" model-key rev-or-err)
                 (begin
@@ -1015,7 +1043,7 @@ Options:
       (die "GNU Guile 3.0 or newer is required (found version ~a)" (version))))
   (call-with-values
    (lambda () (parse-cli (cdr args)))
-   (lambda (cli-config no-mmproj? no-update? dry-run? preset-out host port help? pos extra-args)
+   (lambda (cli-config no-mmproj? no-draft? no-update? dry-run? preset-out host port help? pos extra-args)
      (cond
        (help?
         (print-usage (current-output-port))
@@ -1037,29 +1065,29 @@ Options:
             ((string=? cmd "run")
              (when (not (= (length rest) 1))
                (cli-error "'run' requires exactly one <model> argument"))
-             (cmd-run cfg hf-home (car rest) no-mmproj? no-update? dry-run? cli-overrides extra-args))
+             (cmd-run cfg hf-home (car rest) no-mmproj? no-draft? no-update? dry-run? cli-overrides extra-args))
             ((string=? cmd "router")
              (unless (null? rest)
                (cli-error "'router' takes no positional arguments"))
-             (cmd-router cfg hf-home no-mmproj? no-update? dry-run? preset-out cli-overrides extra-args))
+             (cmd-router cfg hf-home no-mmproj? no-draft? no-update? dry-run? preset-out cli-overrides extra-args))
             ((string=? cmd "update")
              (when (> (length rest) 1)
                (cli-error "'update' takes at most one <model> argument"))
-             (cmd-update cfg (if (null? rest) #f (car rest)) no-mmproj? dry-run?))
+             (cmd-update cfg (if (null? rest) #f (car rest)) no-mmproj? no-draft? dry-run?))
             ((string=? cmd "render-preset")
              (unless (null? rest)
                (cli-error "'render-preset' takes no positional arguments"))
-             (cmd-render-preset cfg (require-hf-hub-dir hf-home) no-mmproj? dry-run? preset-out))
+             (cmd-render-preset cfg (require-hf-hub-dir hf-home) no-mmproj? no-draft? dry-run? preset-out))
             ((string=? cmd "list")
              (unless (null? rest)
                (cli-error "'list' takes no positional arguments"))
-             (cmd-list cfg (require-hf-hub-dir hf-home) no-mmproj?))
+             (cmd-list cfg (require-hf-hub-dir hf-home) no-mmproj? no-draft?))
             ((string=? cmd "check")
              (unless (null? rest)
                (cli-error "'check' takes no positional arguments"))
-             (cmd-check cfg config-path (require-hf-hub-dir hf-home) no-mmproj?))
+             (cmd-check cfg config-path (require-hf-hub-dir hf-home) no-mmproj? no-draft?))
             ((and (null? rest)
                   (assoc cmd (assoc-ref cfg 'models '())))
-             (cmd-run cfg hf-home cmd no-mmproj? no-update? dry-run? cli-overrides extra-args))
+             (cmd-run cfg hf-home cmd no-mmproj? no-draft? no-update? dry-run? cli-overrides extra-args))
             (else
              (cli-error "Unknown subcommand or model: ~a" cmd)))))))))

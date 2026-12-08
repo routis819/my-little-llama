@@ -37,8 +37,12 @@
    (hf-ref . "main")
    (model-file . "gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf")
    (mmproj-file . "mmproj-F16.gguf")
+   (model-draft-file . "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf")
    (alias . "gemma-4-26b-a4b")
    (options
+    ;; Multi-Token Prediction (MTP) speculative decoding
+    (spec-type . "draft-mtp")
+    (spec-draft-n-max . 2)
     (ubatch-size . 512)
     (cache-type-k . "f16")
     (cache-type-v . "f16")
@@ -54,8 +58,12 @@
    (hf-ref . "main")
    (model-file . "gemma-4-31B-it-UD-Q8_K_XL.gguf")
    (mmproj-file . "mmproj-F16.gguf")
+   (model-draft-file . "MTP/mtp-gemma-4-31B-it-Q8_0.gguf")
    (alias . "gemma-4-31b")
    (options
+    ;; Multi-Token Prediction (MTP) speculative decoding
+    (spec-type . "draft-mtp")
+    (spec-draft-n-max . 2)
     (ubatch-size . 512)
     (cache-type-k . "f16")
     (cache-type-v . "q8_0")
@@ -72,11 +80,15 @@
    (hf-ref . "main")
    (model-file . "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf")
    (mmproj-file . "mmproj-F16.gguf")
+   (model-draft-file . "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf")
    (alias . "qwen4-35b-a3b")
    (options
     (image-min-tokens . 1024)
     ;; Layer 2 Engram/PLE (~20.5B) CPU offload
     (override-tensor . ("per_layer_token_embd\\.weight=CPU"))
+    ;; Multi-Token Prediction (MTP) speculative decoding
+    (spec-type . "draft-mtp")
+    (spec-draft-n-max . 2)
     (batch-size . 2048)
     (ubatch-size . 384)
     (flash-attn . "auto")
