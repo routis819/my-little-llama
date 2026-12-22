@@ -113,6 +113,15 @@ link_blob unsloth Qwen4-35B-A3B-GGUF rev3 Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-0000
 link_blob unsloth Qwen4-35B-A3B-GGUF rev3 mmproj-F16.gguf b3
 link_blob unsloth Qwen4-35B-A3B-GGUF rev3 MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf b4
 
+mk_hf_repo unsloth medgemma-2-26B-A4B-it-GGUF main rev4
+link_blob unsloth medgemma-2-26B-A4B-it-GGUF rev4 medgemma-2-26B-A4B-it-UD-Q8_K_XL.gguf b1
+link_blob unsloth medgemma-2-26B-A4B-it-GGUF rev4 mmproj-F16.gguf b2
+
+mk_hf_repo meta-models Muse-Glimmer-1.5-30B-GGUF main rev5
+link_blob meta-models Muse-Glimmer-1.5-30B-GGUF rev5 Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf b1
+link_blob meta-models Muse-Glimmer-1.5-30B-GGUF rev5 mmproj-Muse-Glimmer-1.5-30B-INT4.gguf b2
+link_blob meta-models Muse-Glimmer-1.5-30B-GGUF rev5 dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf b3
+
 cat > "$TMP/bin/hf" <<'EOF'
 #!/bin/sh
 echo "HF_ARGS=$*"
@@ -143,6 +152,8 @@ assert_contains "preset promotes flash-attn to [*]" "flash-attn = on" "$PRESET_O
 assert_contains "preset includes gemma-4-26b-a4b model-draft" "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf" "$PRESET_OUT"
 assert_contains "preset includes gemma-4-31b model-draft" "MTP/mtp-gemma-4-31B-it-Q8_0.gguf" "$PRESET_OUT"
 assert_contains "preset includes qwen4 model-draft" "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf" "$PRESET_OUT"
+assert_contains "preset includes medgemma-2-26b-a4b model" "medgemma-2-26B-A4B-it-UD-Q8_K_XL.gguf" "$PRESET_OUT"
+assert_contains "preset includes muse-glimmer-1.5-30b dflash draft" "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf" "$PRESET_OUT"
 
 RUN_QWEN=$("$BIN" -c "$EXAMPLE_CFG" run qwen4-35b-a3b)
 assert_contains "run invokes hf with MTP include" "--include MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf" "$RUN_QWEN"
